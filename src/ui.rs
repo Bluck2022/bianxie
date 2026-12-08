@@ -45,13 +45,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
-    GetCursorPos, GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, KillTimer,
-    LoadCursorW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW,
-    ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, CS_DROPSHADOW,
-    CS_HREDRAW, CS_VREDRAW, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, HICON,
-    HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND, MB_ICONERROR, MB_OK,
-    MF_SEPARATOR, MF_STRING, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, KillTimer, LoadCursorW, LoadImageW, MessageBoxW, MoveWindow, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
+    TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, ES_AUTOVSCROLL, ES_MULTILINE,
+    ES_WANTRETURN, HICON, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND,
+    IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MSG, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE,
     WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
     WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -707,14 +708,15 @@ pub fn run(config: AppConfig, config_path: PathBuf, needs_setup: bool) -> Result
             .map_err(|e| format!("获取模块句柄失败: {}", e))?
             .into();
 
-        let tray_icon = create_app_icon();
+        let app_icon_big = load_embedded_icon(hinstance, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
+        let tray_icon = load_embedded_icon(hinstance, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance,
-            hIcon: tray_icon,
+            hIcon: app_icon_big,
             hIconSm: tray_icon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: WINDOW_CLASS_NAME,
@@ -1451,7 +1453,25 @@ fn open_path_with_shell(path: &Path) {
     }
 }
 
-/// Generates a clean 32x32 blue rounded-square memo icon in memory (zero external .ico dependency)
+/// Loads the embedded multi-resolution notebook icon (resource ID 1) with fallback.
+unsafe fn load_embedded_icon(hinstance: HINSTANCE, w: i32, h: i32) -> HICON {
+    if let Ok(handle) = LoadImageW(
+        hinstance,
+        PCWSTR(1usize as *const u16),
+        IMAGE_ICON,
+        w.max(16),
+        h.max(16),
+        LR_DEFAULTCOLOR,
+    ) {
+        let icon = HICON(handle.0);
+        if !icon.is_invalid() {
+            return icon;
+        }
+    }
+    create_app_icon()
+}
+
+/// Fallback 32x32 blue rounded-square memo icon in memory
 unsafe fn create_app_icon() -> HICON {
     const S: usize = 32;
     let mut pixels = vec![0u8; S * S * 4]; // BGRA

@@ -12,15 +12,15 @@ use windows::Win32::UI::Controls::EM_SETPASSWORDCHAR;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, LoadCursorW, MessageBoxW, PostMessageW, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, BM_GETCHECK,
-    BM_SETCHECK, BS_AUTORADIOBUTTON,
-    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_PASSWORD,
-    HMENU, HWND_TOPMOST, IDC_ARROW, MB_ICONWARNING, MB_OK, SPI_GETWORKAREA, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_SHOW, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFONT,
-    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_EX_TOPMOST, WS_GROUP,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadImageW, MessageBoxW, PostMessageW,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, BM_GETCHECK, BM_SETCHECK, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
+    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_PASSWORD, HICON, HMENU,
+    HWND_TOPMOST, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONWARNING, MB_OK, SM_CXSMICON,
+    SM_CYSMICON, SPI_GETWORKAREA, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW, WINDOW_STYLE, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_DLGMODALFRAME, WS_EX_TOPMOST, WS_GROUP, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 pub const WM_APP_SETTINGS_SAVED: u32 = WM_APP + 20;
@@ -99,11 +99,23 @@ pub fn open_settings_window(owner: HWND, cfg: &AppConfig) {
 
         CLASS_REGISTERED.with(|reg| {
             if !*reg.borrow() {
+                let sm_icon = LoadImageW(
+                    hinstance,
+                    windows::core::PCWSTR(1usize as *const u16),
+                    IMAGE_ICON,
+                    GetSystemMetrics(SM_CXSMICON).max(16),
+                    GetSystemMetrics(SM_CYSMICON).max(16),
+                    LR_DEFAULTCOLOR,
+                )
+                .map(|h| HICON(h.0))
+                .unwrap_or_default();
                 let wc = WNDCLASSEXW {
                     cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                     style: CS_HREDRAW | CS_VREDRAW,
                     lpfnWndProc: Some(settings_wnd_proc),
                     hInstance: hinstance,
+                    hIcon: sm_icon,
+                    hIconSm: sm_icon,
                     hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                     hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut _),
                     lpszClassName: SETTINGS_CLASS,
