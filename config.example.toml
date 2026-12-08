@@ -1,0 +1,19 @@
+# 工作速记配置文件示例（复制为 config.toml，或直接在程序右上角 ⚙ 设置窗口中填写）
+base_url = "https://memos.example.com"
+api_token = "memos_pat_xxxxxxxxxxxxxxxxxxxxxxxx"
+space_uid = "00000000-0000-0000-0000-000000000000"
+
+# 全局呼出/隐藏快捷键，例如 "Alt+M" 或 "Ctrl+Shift+M"
+hotkey = "Alt+M"
+
+# 4 种界面主题风格："light"（清爽浅色） / "warm"（暖白纸感） / "dark"（极客深色） / "nord"（极光深蓝）
+theme = "light"
+
+# 是否置顶显示
+always_on_top = true
+
+# 启动时是否静默隐藏在系统托盘（按快捷键呼出）
+start_minimized = false
+
+# 快捷标签按钮
+quick_tags = ["#AI对话", "#工作"]

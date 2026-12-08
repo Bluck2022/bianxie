@@ -1,0 +1,1503 @@
+use crate::clipboard::{
+    copy_text_to_clipboard, load_image_from_path, pick_image_files, try_read_clipboard_images,
+    PendingImage,
+};
+use crate::config::{AppConfig, ThemeKind};
+use crate::memos::{MemoItem, MemosClient};
+use crate::renderer::{
+    make_wide, pcwstr, rect_contains, CachedThumb, DayFilter, HitAction, HitRegion, RenderState,
+    Renderer, ThemePalette, WINDOW_WIDTH_DIP,
+};
+use crate::settings_ui::{
+    open_settings_window, take_saved_result, WM_APP_SETTINGS_CLOSED,
+    WM_APP_SETTINGS_PREVIEW_THEME, WM_APP_SETTINGS_SAVED,
+};
+use crate::timeutil::{today_local, yesterday_local};
+use crate::worker::{spawn_worker, WorkerCommand, WorkerEvent, WorkerHandle, WM_APP_WORKER};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateFontW, CreateSolidBrush, DeleteObject, InvalidateRect, BeginPaint,
+    EndPaint, SetBkColor, SetTextColor, HBRUSH, HDC, HFONT, PAINTSTRUCT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL, WM_MOUSELEAVE};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, RegisterHotKey, ReleaseCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_RETURN,
+};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, SetWindowSubclass,
+    ShellExecuteW, Shell_NotifyIconW, HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
+    GetCursorPos, GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, KillTimer,
+    LoadCursorW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW,
+    ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, CS_DROPSHADOW,
+    CS_HREDRAW, CS_VREDRAW, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, HICON,
+    HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND, MB_ICONERROR, MB_OK,
+    MF_SEPARATOR, MF_STRING, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_PASTE, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_VISIBLE, WS_VSCROLL,
+};
+
+pub const WINDOW_CLASS_NAME: windows::core::PCWSTR = w!("BianxieMemosQuickNoteClass");
+pub const WM_APP_SHOW: u32 = WM_APP + 1;
+const WM_APP_TRAY: u32 = WM_APP + 2;
+const WM_APP_SEND: u32 = WM_APP + 3;
+const WM_APP_PASTE_IMG: u32 = WM_APP + 4;
+
+const HOTKEY_ID: i32 = 1001;
+const TRAY_ICON_ID: u32 = 2001;
+const TIMER_TOAST: usize = 3001;
+const TIMER_CONFIRM: usize = 3002;
+
+const MENU_TOGGLE: usize = 4001;
+const MENU_DRAWER: usize = 4002;
+const MENU_REFRESH: usize = 4003;
+const MENU_SETTINGS: usize = 4004;
+const MENU_OPEN_CONFIG: usize = 4005;
+const MENU_EXIT: usize = 4006;
+
+const EDIT_SUBCLASS_ID: usize = 5001;
+const EDIT_CTRL_ID: isize = 6001;
+
+thread_local! {
+    static APP_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
+
+struct AppState {
+    config: AppConfig,
+    config_path: PathBuf,
+    hwnd: HWND,
+    edit_hwnd: HWND,
+    edit_font: HFONT,
+    edit_bg_brush: HBRUSH,
+    tray_icon: HICON,
+    dpi: u32,
+    renderer: Renderer,
+    worker: WorkerHandle,
+
+    // UI State
+    visible: bool,
+    connected: bool,
+    space_title: String,
+    sending: bool,
+    loading: bool,
+    toast: Option<(String, bool)>,
+    pending_images: Vec<PendingImage>,
+    next_pending_id: u64,
+
+    // Drawer is collapsed by default per user preference!
+    drawer_expanded: bool,
+    day_filter: DayFilter,
+    memos: Vec<MemoItem>,
+    expanded_memos: HashSet<String>,
+    thumbs: HashMap<String, CachedThumb>,
+    requested_thumbs: HashSet<String>,
+
+    // Confirm states (2-click safety for deleting images/memos)
+    confirm_delete_att: Option<(String, String)>,
+    confirm_delete_memo: Option<String>,
+
+    // Scroll & Hit-test
+    scroll_y: f32,
+    max_scroll_y: f32,
+    timeline_viewport_rect: D2D_RECT_F,
+    hits: Vec<HitRegion>,
+    hover_point: Option<(f32, f32)>,
+    tracking_mouse: bool,
+    last_refresh: Instant,
+    hotkey_registered: bool,
+}
+
+impl AppState {
+    fn sync_edit_style(&mut self) {
+        unsafe {
+            if !self.edit_bg_brush.is_invalid() {
+                let _ = DeleteObject(self.edit_bg_brush);
+            }
+            let palette = ThemePalette::get(self.config.theme_kind());
+            self.edit_bg_brush = CreateSolidBrush(COLORREF(palette.edit_bg_rgb));
+
+            if !self.edit_font.is_invalid() {
+                let _ = DeleteObject(self.edit_font);
+            }
+            let font_h = -((13.0 * self.dpi as f32 / 96.0).round() as i32);
+            self.edit_font = CreateFontW(
+                font_h,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5, // CLEARTYPE_QUALITY
+                0,
+                w!("Microsoft YaHei UI"),
+            );
+            if !self.edit_hwnd.is_invalid() {
+                SendMessageW(
+                    self.edit_hwnd,
+                    WM_SETFONT,
+                    WPARAM(self.edit_font.0 as usize),
+                    LPARAM(1),
+                );
+                let _ = InvalidateRect(self.edit_hwnd, None, true);
+            }
+        }
+    }
+
+    fn make_render_state(&self) -> RenderState<'_> {
+        RenderState {
+            theme: self.config.theme_kind(),
+            space_title: &self.space_title,
+            connected: self.connected,
+            hotkey_label: &self.config.hotkey,
+            pinned: self.config.always_on_top,
+            sending: self.sending,
+            loading: self.loading,
+            toast: self.toast.as_ref().map(|(s, e)| (s.as_str(), *e)),
+            quick_tags: &self.config.quick_tags,
+            pending_images: &self.pending_images,
+            drawer_expanded: self.drawer_expanded,
+            day_filter: self.day_filter,
+            memos: &self.memos,
+            expanded_memos: &self.expanded_memos,
+            thumbs: &self.thumbs,
+            confirm_delete_att: self
+                .confirm_delete_att
+                .as_ref()
+                .map(|(m, a)| (m.as_str(), a.as_str())),
+            confirm_delete_memo: self.confirm_delete_memo.as_deref(),
+            scroll_y: self.scroll_y,
+            hover_point: self.hover_point,
+        }
+    }
+
+    fn desired_window_px(&self) -> (i32, i32) {
+        let scale = self.dpi as f32 / 96.0;
+        let rs = self.make_render_state();
+        let h_dip = Renderer::compute_desired_height_dip(&rs);
+        (
+            (WINDOW_WIDTH_DIP * scale).round() as i32,
+            (h_dip * scale).round() as i32,
+        )
+    }
+
+    fn sync_window_size_and_edit(&mut self) {
+        let (target_w, target_h) = self.desired_window_px();
+        unsafe {
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+            let cur_w = wr.right - wr.left;
+            let cur_h = wr.bottom - wr.top;
+
+            if cur_w != target_w || cur_h != target_h {
+                let mut wa = RECT::default();
+                let _ = SystemParametersInfoW(
+                    SPI_GETWORKAREA,
+                    0,
+                    Some(&mut wa as *mut RECT as *mut _),
+                    Default::default(),
+                );
+                let mut new_x = wr.left;
+                let mut new_y = wr.top;
+                if new_y + target_h > wa.bottom - 8 {
+                    new_y = (wa.bottom - 8 - target_h).max(wa.top + 8);
+                }
+                if new_x + target_w > wa.right - 8 {
+                    new_x = (wa.right - 8 - target_w).max(wa.left + 8);
+                }
+                let z = if self.config.always_on_top {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                };
+                let _ = SetWindowPos(self.hwnd, z, new_x, new_y, target_w, target_h, SWP_NOACTIVATE);
+            }
+
+            self.reposition_edit();
+        }
+    }
+
+    fn reposition_edit(&self) {
+        let scale = self.dpi as f32 / 96.0;
+        let rs = self.make_render_state();
+        let er = Renderer::compute_edit_rect_dip(&rs, WINDOW_WIDTH_DIP);
+        unsafe {
+            if !self.edit_hwnd.is_invalid() {
+                let _ = MoveWindow(
+                    self.edit_hwnd,
+                    (er.left * scale).round() as i32,
+                    (er.top * scale).round() as i32,
+                    ((er.right - er.left) * scale).round() as i32,
+                    ((er.bottom - er.top) * scale).round() as i32,
+                    true,
+                );
+            }
+        }
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>, is_err: bool) {
+        self.toast = Some((msg.into(), is_err));
+        self.sync_window_size_and_edit();
+        self.invalidate();
+        unsafe {
+            SetTimer(self.hwnd, TIMER_TOAST, 2600, None);
+        }
+    }
+
+    fn clear_confirm(&mut self) {
+        self.confirm_delete_att = None;
+        self.confirm_delete_memo = None;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_CONFIRM);
+        }
+    }
+
+    fn show_window(&mut self) {
+        unsafe {
+            let z = if self.config.always_on_top {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            let _ = SetWindowPos(self.hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(self.edit_hwnd);
+        }
+        self.visible = true;
+        self.sync_window_size_and_edit();
+        self.invalidate();
+
+        // Silently refresh if last sync was > 45 seconds ago
+        if self.last_refresh.elapsed().as_secs() > 45 && !self.loading {
+            self.trigger_refresh();
+        }
+    }
+
+    fn hide_window(&mut self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        self.visible = false;
+        self.hover_point = None;
+        self.clear_confirm();
+        // Free backbuffer bitmap while hidden to keep idle RAM ultra low (~4-7 MB)
+        self.renderer.release_backbuffer();
+    }
+
+    fn toggle_window(&mut self) {
+        if self.visible {
+            self.hide_window();
+        } else {
+            self.show_window();
+        }
+    }
+
+    fn trigger_refresh(&mut self) {
+        self.loading = true;
+        self.last_refresh = Instant::now();
+        let _ = self.worker.tx.send(WorkerCommand::RefreshMemos);
+        self.invalidate();
+    }
+
+    fn request_visible_thumbs(&mut self) {
+        if !self.drawer_expanded {
+            return;
+        }
+        let target_date = match self.day_filter {
+            DayFilter::Today => today_local(),
+            DayFilter::Yesterday => yesterday_local(),
+        };
+        let mut to_load = Vec::new();
+        for m in &self.memos {
+            if m.local_date != target_date {
+                continue;
+            }
+            for att in &m.attachments {
+                if att.is_image()
+                    && !self.thumbs.contains_key(&att.name)
+                    && !self.requested_thumbs.contains(&att.name)
+                {
+                    to_load.push(att.clone());
+                }
+            }
+        }
+        for att in to_load {
+            self.requested_thumbs.insert(att.name.clone());
+            let _ = self.worker.tx.send(WorkerCommand::LoadThumbnail { att });
+        }
+    }
+
+    fn get_edit_text(&self) -> String {
+        unsafe {
+            let len = GetWindowTextLengthW(self.edit_hwnd);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let actual = GetWindowTextW(self.edit_hwnd, &mut buf);
+            String::from_utf16_lossy(&buf[..actual as usize]).replace("\r\n", "\n")
+        }
+    }
+
+    fn set_edit_text(&self, text: &str) {
+        let crlf = text.replace("\r\n", "\n").replace('\n', "\r\n");
+        let wide = make_wide(&crlf);
+        unsafe {
+            let _ = SetWindowTextW(self.edit_hwnd, pcwstr(&wide));
+        }
+    }
+
+    fn insert_tag_in_edit(&self, tag: &str) {
+        let existing = self.get_edit_text();
+        let prefix = if !existing.is_empty() && !existing.ends_with(' ') && !existing.ends_with('\n') {
+            " "
+        } else {
+            ""
+        };
+        let snippet = format!("{}{} ", prefix, tag);
+        let wide = make_wide(&snippet);
+        unsafe {
+            let _ = SetFocus(self.edit_hwnd);
+            SendMessageW(
+                self.edit_hwnd,
+                EM_REPLACESEL,
+                WPARAM(1),
+                LPARAM(wide.as_ptr() as isize),
+            );
+        }
+    }
+
+    fn handle_send_memo(&mut self) {
+        if self.sending {
+            return;
+        }
+        let text = self.get_edit_text();
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() && self.pending_images.is_empty() {
+            self.show_toast("请先输入文字或粘贴一张图片", true);
+            return;
+        }
+
+        let imgs: Vec<(String, String, Vec<u8>)> = self
+            .pending_images
+            .iter()
+            .map(|p| (p.filename.clone(), p.mime_type.clone(), p.upload_bytes.clone()))
+            .collect();
+
+        self.sending = true;
+        self.invalidate();
+        let _ = self.worker.tx.send(WorkerCommand::SendMemo {
+            content: trimmed,
+            images: imgs,
+        });
+    }
+
+    fn handle_paste_clipboard_images(&mut self) -> bool {
+        match try_read_clipboard_images(self.hwnd, &mut self.next_pending_id) {
+            Ok(Some(imgs)) => {
+                let count = imgs.len();
+                self.pending_images.extend(imgs);
+                self.sync_window_size_and_edit();
+                self.show_toast(format!("已粘贴 {} 张图片（发送前可点 × 移除）", count), false);
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                self.show_toast(e, true);
+                true
+            }
+        }
+    }
+
+    fn add_image_files(&mut self, paths: &[PathBuf]) {
+        let mut added = 0usize;
+        for p in paths {
+            self.next_pending_id += 1;
+            match load_image_from_path(p, self.next_pending_id) {
+                Ok(img) => {
+                    self.pending_images.push(img);
+                    added += 1;
+                }
+                Err(e) => {
+                    self.show_toast(e, true);
+                }
+            }
+        }
+        if added > 0 {
+            self.sync_window_size_and_edit();
+            self.show_toast(format!("已添加 {} 张图片", added), false);
+        }
+    }
+
+    fn handle_action(&mut self, action: HitAction) {
+        match action {
+            HitAction::TitleBarDrag => unsafe {
+                let _ = ReleaseCapture();
+                SendMessageW(
+                    self.hwnd,
+                    WM_NCLBUTTONDOWN,
+                    WPARAM(HTCAPTION as usize),
+                    LPARAM(0),
+                );
+            },
+            HitAction::OpenSettings => {
+                open_settings_window(self.hwnd, &self.config);
+            }
+            HitAction::CycleTheme => {
+                let next = self.config.theme_kind().next();
+                self.config.set_theme(next);
+                let _ = self.config.save(&self.config_path);
+                self.sync_edit_style();
+                self.show_toast(format!("已切换主题：{}", next.display_name()), false);
+            }
+            HitAction::TogglePin => {
+                self.config.always_on_top = !self.config.always_on_top;
+                let _ = self.config.save(&self.config_path);
+                unsafe {
+                    let z = if self.config.always_on_top {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_NOTOPMOST
+                    };
+                    let _ = SetWindowPos(self.hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                self.show_toast(
+                    if self.config.always_on_top {
+                        "已开启窗口置顶"
+                    } else {
+                        "已取消窗口置顶"
+                    },
+                    false,
+                );
+            }
+            HitAction::Refresh => {
+                self.trigger_refresh();
+            }
+            HitAction::HideToTray => {
+                self.hide_window();
+            }
+            HitAction::PickImage => {
+                let paths = pick_image_files(self.hwnd);
+                if !paths.is_empty() {
+                    self.add_image_files(&paths);
+                }
+                unsafe {
+                    let _ = SetFocus(self.edit_hwnd);
+                }
+            }
+            HitAction::InsertTag(tag) => {
+                self.insert_tag_in_edit(&tag);
+            }
+            HitAction::SendMemo => {
+                self.handle_send_memo();
+            }
+            HitAction::RemovePendingImage(id) => {
+                self.pending_images.retain(|p| p.id != id);
+                self.sync_window_size_and_edit();
+                self.invalidate();
+            }
+            HitAction::ToggleDrawer => {
+                self.drawer_expanded = !self.drawer_expanded;
+                self.scroll_y = 0.0;
+                self.clear_confirm();
+                self.sync_window_size_and_edit();
+                if self.drawer_expanded {
+                    self.request_visible_thumbs();
+                }
+                self.invalidate();
+            }
+            HitAction::SelectDay(day) => {
+                if self.day_filter != day {
+                    self.day_filter = day;
+                    self.scroll_y = 0.0;
+                    self.clear_confirm();
+                    self.request_visible_thumbs();
+                    self.invalidate();
+                }
+            }
+            HitAction::ToggleExpandMemo(memo_name) => {
+                if !self.expanded_memos.remove(&memo_name) {
+                    self.expanded_memos.insert(memo_name);
+                }
+                self.invalidate();
+            }
+            HitAction::CopyMemo(memo_name) => {
+                if let Some(m) = self.memos.iter().find(|x| x.name == memo_name) {
+                    if copy_text_to_clipboard(self.hwnd, &m.content) {
+                        self.show_toast("已复制全文到剪贴板", false);
+                    }
+                }
+            }
+            HitAction::DeleteMemo(memo_name) => {
+                if self.confirm_delete_memo.as_deref() == Some(memo_name.as_str()) {
+                    self.clear_confirm();
+                    let _ = self.worker.tx.send(WorkerCommand::DeleteMemo { memo_name });
+                    self.show_toast("正在删除记录…", false);
+                } else {
+                    self.confirm_delete_att = None;
+                    self.confirm_delete_memo = Some(memo_name);
+                    unsafe {
+                        SetTimer(self.hwnd, TIMER_CONFIRM, 3200, None);
+                    }
+                    self.invalidate();
+                }
+            }
+            HitAction::OpenAttachment { memo_name, att_name } => {
+                if let Some(att) = self
+                    .memos
+                    .iter()
+                    .find(|m| m.name == memo_name)
+                    .and_then(|m| m.attachments.iter().find(|a| a.name == att_name))
+                    .cloned()
+                {
+                    let _ = self.worker.tx.send(WorkerCommand::OpenFullImage { att });
+                    self.show_toast("正在打开原图…", false);
+                }
+            }
+            HitAction::DeleteAttachment { memo_name, att_name } => {
+                let is_confirming = self
+                    .confirm_delete_att
+                    .as_ref()
+                    .map(|(m, a)| m == &memo_name && a == &att_name)
+                    .unwrap_or(false);
+                if is_confirming {
+                    self.clear_confirm();
+                    if let Some(m) = self.memos.iter().find(|x| x.name == memo_name) {
+                        let remaining = m
+                            .attachments
+                            .iter()
+                            .filter(|a| a.name != att_name)
+                            .cloned()
+                            .collect();
+                        let _ = self.worker.tx.send(WorkerCommand::DeleteAttachment {
+                            memo_name,
+                            remaining_attachments: remaining,
+                            deleted_attachment_name: att_name,
+                        });
+                        self.show_toast("正在从 Memos 删除图片…", false);
+                    }
+                } else {
+                    self.confirm_delete_memo = None;
+                    self.confirm_delete_att = Some((memo_name, att_name));
+                    unsafe {
+                        SetTimer(self.hwnd, TIMER_CONFIRM, 3200, None);
+                    }
+                    self.invalidate();
+                }
+            }
+        }
+    }
+
+    fn drain_worker_events(&mut self) {
+        let mut events = Vec::new();
+        while let Ok(evt) = self.worker.rx.try_recv() {
+            events.push(evt);
+        }
+        for evt in events {
+            match evt {
+                WorkerEvent::SpaceConnected { title } => {
+                    self.connected = true;
+                    self.space_title = title;
+                    self.invalidate();
+                }
+                WorkerEvent::MemosLoaded(list) => {
+                    self.loading = false;
+                    self.connected = true;
+                    self.memos = list;
+                    self.request_visible_thumbs();
+                    self.invalidate();
+                }
+                WorkerEvent::MemoSent(created) => {
+                    self.sending = false;
+                    self.set_edit_text("");
+                    // Cache thumbnails for newly uploaded images immediately
+                    for (att, pending) in created.attachments.iter().zip(self.pending_images.iter()) {
+                        self.thumbs.insert(
+                            att.name.clone(),
+                            CachedThumb {
+                                width: pending.thumb_w,
+                                height: pending.thumb_h,
+                                bgra: pending.thumb_bgra.clone(),
+                            },
+                        );
+                    }
+                    self.pending_images.clear();
+                    self.memos.insert(0, created);
+                    self.sync_window_size_and_edit();
+                    self.show_toast("已写入「工作笔记」空间", false);
+                    unsafe {
+                        let _ = SetFocus(self.edit_hwnd);
+                    }
+                }
+                WorkerEvent::AttachmentDeleted {
+                    memo_name,
+                    deleted_attachment_name,
+                } => {
+                    if let Some(m) = self.memos.iter_mut().find(|x| x.name == memo_name) {
+                        m.attachments.retain(|a| a.name != deleted_attachment_name);
+                    }
+                    self.thumbs.remove(&deleted_attachment_name);
+                    self.show_toast("图片已从 Memos 删除", false);
+                }
+                WorkerEvent::MemoDeleted { memo_name } => {
+                    self.memos.retain(|m| m.name != memo_name);
+                    self.show_toast("记录已从 Memos 删除", false);
+                }
+                WorkerEvent::ThumbnailLoaded {
+                    att_name,
+                    width,
+                    height,
+                    bgra,
+                } => {
+                    self.thumbs.insert(att_name, CachedThumb { width, height, bgra });
+                    self.invalidate();
+                }
+                WorkerEvent::FullImageReady { path } => {
+                    open_path_with_shell(&path);
+                }
+                WorkerEvent::Error(msg) => {
+                    self.sending = false;
+                    self.loading = false;
+                    self.show_toast(msg, true);
+                }
+            }
+        }
+    }
+}
+
+pub fn run(config: AppConfig, config_path: PathBuf, needs_setup: bool) -> Result<(), String> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        let hinstance: HINSTANCE = GetModuleHandleW(None)
+            .map_err(|e| format!("获取模块句柄失败: {}", e))?
+            .into();
+
+        let tray_icon = create_app_icon();
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance,
+            hIcon: tray_icon,
+            hIconSm: tray_icon,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: WINDOW_CLASS_NAME,
+            ..Default::default()
+        };
+
+        if RegisterClassExW(&wc) == 0 {
+            return Err("注册窗口类失败".to_string());
+        }
+
+        let ex_style = if config.always_on_top {
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+        } else {
+            WS_EX_TOOLWINDOW
+        };
+
+        let hwnd = CreateWindowExW(
+            ex_style,
+            WINDOW_CLASS_NAME,
+            w!("工作速记"),
+            WS_POPUP | WS_CLIPCHILDREN,
+            0,
+            0,
+            444,
+            268,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .map_err(|e| format!("创建窗口失败: {}", e))?;
+
+        // Enable Win11 native rounded corners
+        let corner_pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_pref as *const _ as *const _,
+            std::mem::size_of_val(&corner_pref) as u32,
+        );
+
+        DragAcceptFiles(hwnd, true);
+
+        // Native multiline EDIT control -> 100% native Windows Chinese IME!
+        let edit_hwnd = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32),
+            20,
+            60,
+            400,
+            84,
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::HMENU(EDIT_CTRL_ID as *mut _),
+            hinstance,
+            None,
+        )
+        .map_err(|e| format!("创建输入框失败: {}", e))?;
+
+        let _ = SetWindowSubclass(edit_hwnd, Some(edit_subclass_proc), EDIT_SUBCLASS_ID, hwnd.0 as usize);
+
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let renderer = Renderer::new()?;
+        let client = MemosClient::new(
+            config.normalized_base_url(),
+            config.api_token.clone(),
+            config.space_resource_name(),
+        );
+        let worker = spawn_worker(client, hwnd);
+
+        // Register global hotkey (default Alt+M)
+        let (hk_mods, hk_vk) = config.parse_hotkey();
+        let hotkey_registered = RegisterHotKey(hwnd, HOTKEY_ID, hk_mods, hk_vk).is_ok();
+
+        // Add System Tray icon
+        add_tray_icon(hwnd, tray_icon, &config.hotkey);
+
+        let start_minimized = config.start_minimized;
+
+        let mut app = AppState {
+            config,
+            config_path,
+            hwnd,
+            edit_hwnd,
+            edit_font: HFONT::default(),
+            edit_bg_brush: HBRUSH::default(),
+            tray_icon,
+            dpi,
+            renderer,
+            worker,
+            visible: false,
+            connected: false,
+            space_title: "工作记录".to_string(),
+            sending: false,
+            loading: true,
+            toast: None,
+            pending_images: Vec::new(),
+            next_pending_id: 1,
+            drawer_expanded: false, // Default hidden per user requirement!
+            day_filter: DayFilter::Today,
+            memos: Vec::new(),
+            expanded_memos: HashSet::new(),
+            thumbs: HashMap::new(),
+            requested_thumbs: HashSet::new(),
+            confirm_delete_att: None,
+            confirm_delete_memo: None,
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
+            timeline_viewport_rect: D2D_RECT_F::default(),
+            hits: Vec::new(),
+            hover_point: None,
+            tracking_mouse: false,
+            last_refresh: Instant::now(),
+            hotkey_registered,
+        };
+
+        app.sync_edit_style();
+
+        // Center initial window cleanly in work area
+        let (w_px, h_px) = app.desired_window_px();
+        let mut wa = RECT::default();
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut wa as *mut RECT as *mut _),
+            Default::default(),
+        );
+        let init_x = wa.left + ((wa.right - wa.left) - w_px) / 2;
+        let init_y = wa.top + ((wa.bottom - wa.top) - h_px) / 3;
+        let z = if app.config.always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(hwnd, z, init_x, init_y, w_px, h_px, SWP_NOACTIVATE);
+        app.reposition_edit();
+
+        if !app.hotkey_registered {
+            app.toast = Some((
+                format!("快捷键 {} 被其他程序占用，可在 config.toml 修改", app.config.hotkey),
+                true,
+            ));
+            SetTimer(hwnd, TIMER_TOAST, 4000, None);
+        }
+
+        // Kick off initial space check + fetch memos if configured
+        if !needs_setup {
+            let _ = app.worker.tx.send(WorkerCommand::InitAndFetch);
+        } else {
+            app.loading = false;
+            app.space_title = "待配置".to_string();
+        }
+
+        if !start_minimized || needs_setup {
+            app.show_window();
+        }
+
+        let open_setup_cfg = if needs_setup { Some(app.config.clone()) } else { None };
+
+        APP_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(app);
+        });
+
+        if let Some(ref setup_cfg) = open_setup_cfg {
+            open_settings_window(hwnd, setup_cfg);
+        }
+
+        // Standard low-CPU Win32 message loop (0% CPU when idle!)
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        Ok(())
+    }
+}
+
+pub fn notify_existing_instance() -> bool {
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(WINDOW_CLASS_NAME, PCWSTR::null()) {
+            if !hwnd.is_invalid() {
+                let _ = PostMessageW(hwnd, WM_APP_SHOW, WPARAM(0), LPARAM(0));
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub fn show_error_dialog(msg: &str) {
+    let text = make_wide(msg);
+    let title = make_wide("工作速记 - 提示");
+    unsafe {
+        MessageBoxW(None, pcwstr(&text), pcwstr(&title), MB_OK | MB_ICONERROR);
+    }
+}
+
+unsafe extern "system" fn edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    ref_data: usize,
+) -> LRESULT {
+    let parent = HWND(ref_data as *mut _);
+    match msg {
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            if vk == VK_ESCAPE.0 {
+                let _ = PostMessageW(parent, WM_CLOSE, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            if ctrl && vk == VK_RETURN.0 {
+                let _ = PostMessageW(parent, WM_APP_SEND, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
+            if ctrl && vk == b'A' as u16 {
+                SendMessageW(hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1));
+                return LRESULT(0);
+            }
+            if ctrl && vk == b'V' as u16 {
+                // Ask parent synchronously if clipboard has an image; if so, consume Ctrl+V!
+                let handled = SendMessageW(parent, WM_APP_PASTE_IMG, WPARAM(0), LPARAM(0));
+                if handled.0 != 0 {
+                    return LRESULT(0);
+                }
+            }
+        }
+        WM_PASTE => {
+            let handled = SendMessageW(parent, WM_APP_PASTE_IMG, WPARAM(0), LPARAM(0));
+            if handled.0 != 0 {
+                return LRESULT(0);
+            }
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => LRESULT(0),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_APP_SHOW => {
+            with_app(|app| app.show_window());
+            LRESULT(0)
+        }
+        WM_APP_WORKER => {
+            with_app(|app| app.drain_worker_events());
+            LRESULT(0)
+        }
+        WM_APP_SEND => {
+            with_app(|app| app.handle_send_memo());
+            LRESULT(0)
+        }
+        WM_APP_PASTE_IMG => {
+            let mut handled = false;
+            with_app(|app| {
+                handled = app.handle_paste_clipboard_images();
+            });
+            LRESULT(if handled { 1 } else { 0 })
+        }
+        WM_APP_SETTINGS_PREVIEW_THEME => {
+            let idx = wparam.0;
+            if idx < ThemeKind::ALL.len() {
+                with_app(|app| {
+                    app.config.set_theme(ThemeKind::ALL[idx]);
+                    app.sync_edit_style();
+                    app.invalidate();
+                });
+            }
+            LRESULT(0)
+        }
+        WM_APP_SETTINGS_SAVED => {
+            if let Some(res) = take_saved_result() {
+                with_app(|app| {
+                    let hotkey_changed = !app.config.hotkey.eq_ignore_ascii_case(&res.hotkey);
+                    app.config.base_url = res.base_url;
+                    app.config.api_token = res.api_token;
+                    app.config.space_uid = res.space_uid;
+                    app.config.hotkey = res.hotkey;
+                    app.config.set_theme(res.theme);
+
+                    if let Err(e) = app.config.save(&app.config_path) {
+                        app.show_toast(e, true);
+                        return;
+                    }
+
+                    if hotkey_changed {
+                        if app.hotkey_registered {
+                            let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+                        }
+                        let (mods, vk) = app.config.parse_hotkey();
+                        app.hotkey_registered = RegisterHotKey(hwnd, HOTKEY_ID, mods, vk).is_ok();
+                        update_tray_tooltip(hwnd, app.tray_icon, &app.config.hotkey);
+                    }
+
+                    app.sync_edit_style();
+                    app.connected = false;
+                    app.loading = true;
+                    app.memos.clear();
+                    app.thumbs.clear();
+                    app.requested_thumbs.clear();
+                    app.scroll_y = 0.0;
+                    app.last_refresh = Instant::now();
+
+                    let _ = app.worker.tx.send(WorkerCommand::Reconfigure {
+                        base_url: app.config.normalized_base_url(),
+                        token: app.config.api_token.clone(),
+                        space_name: app.config.space_resource_name(),
+                    });
+
+                    if !app.hotkey_registered {
+                        app.show_toast(
+                            format!("已保存，但快捷键 {} 被占用", app.config.hotkey),
+                            true,
+                        );
+                    } else {
+                        app.show_toast(
+                            format!("设置已保存（主题：{}），正在连接…", res.theme.display_name()),
+                            false,
+                        );
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_APP_SETTINGS_CLOSED => {
+            with_app(|app| {
+                let _ = SetFocus(app.edit_hwnd);
+                app.invalidate();
+            });
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_ID {
+                with_app(|app| app.toggle_window());
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            // Closing or pressing Esc hides to system tray instead of quitting
+            with_app(|app| app.hide_window());
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u16 == VK_ESCAPE.0 {
+                with_app(|app| app.hide_window());
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLOREDIT => {
+            let mut res = LRESULT(0);
+            with_app(|app| {
+                let hdc = HDC(wparam.0 as *mut _);
+                let pal = ThemePalette::get(app.config.theme_kind());
+                SetTextColor(hdc, COLORREF(pal.edit_fg_rgb));
+                SetBkColor(hdc, COLORREF(pal.edit_bg_rgb));
+                res = LRESULT(app.edit_bg_brush.0 as isize);
+            });
+            if res.0 != 0 {
+                res
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            with_app(|app| {
+                app.dpi = new_dpi.max(96);
+                app.sync_edit_style();
+                app.sync_window_size_and_edit();
+                app.invalidate();
+            });
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            with_app(|app| {
+                app.reposition_edit();
+                app.invalidate();
+            });
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            with_app(|app| {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let px_w = rc.right - rc.left;
+                let px_h = rc.bottom - rc.top;
+                let dpi = app.dpi;
+                let layout = paint_app_state(app, hdc, px_w, px_h, dpi);
+                app.timeline_viewport_rect = layout.timeline_viewport_rect;
+                app.max_scroll_y = layout.max_scroll_y;
+                app.scroll_y = app.scroll_y.clamp(0.0, app.max_scroll_y);
+                app.hits = layout.hits;
+            });
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            with_app(|app| {
+                if !app.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    app.tracking_mouse = true;
+                }
+                let scale = app.dpi as f32 / 96.0;
+                app.hover_point = Some((x_px / scale, y_px / scale));
+                app.invalidate();
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                app.tracking_mouse = false;
+                app.hover_point = None;
+                app.invalidate();
+            });
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let mut handled = false;
+            with_app(|app| {
+                if let Some((hx, hy)) = app.hover_point {
+                    let pointer = app
+                        .hits
+                        .iter()
+                        .find(|h| rect_contains(&h.rect, hx, hy))
+                        .map(|h| h.pointer_cursor)
+                        .unwrap_or(false);
+                    if pointer {
+                        if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+                            SetCursor(cur);
+                            handled = true;
+                        }
+                    }
+                }
+            });
+            if handled {
+                LRESULT(1)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_LBUTTONDOWN => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            with_app(|app| {
+                let scale = app.dpi as f32 / 96.0;
+                let x = x_px / scale;
+                let y = y_px / scale;
+                let hit = app
+                    .hits
+                    .iter()
+                    .find(|h| rect_contains(&h.rect, x, y))
+                    .map(|h| h.action.clone());
+                if let Some(action) = hit {
+                    app.handle_action(action);
+                } else {
+                    app.clear_confirm();
+                    app.invalidate();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            with_app(|app| {
+                if app.drawer_expanded && app.max_scroll_y > 0.0 {
+                    app.scroll_y = (app.scroll_y - (delta / 120.0) * 44.0).clamp(0.0, app.max_scroll_y);
+                    app.invalidate();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut _);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            let mut paths = Vec::new();
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                let mut buf = vec![0u16; (len + 1) as usize];
+                DragQueryFileW(hdrop, i, Some(&mut buf));
+                let s = String::from_utf16_lossy(&buf[..len as usize]);
+                paths.push(PathBuf::from(s));
+            }
+            DragFinish(hdrop);
+            with_app(|app| {
+                if !paths.is_empty() {
+                    app.add_image_files(&paths);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_TOAST => {
+                    let _ = KillTimer(hwnd, TIMER_TOAST);
+                    with_app(|app| {
+                        app.toast = None;
+                        app.sync_window_size_and_edit();
+                        app.invalidate();
+                    });
+                }
+                TIMER_CONFIRM => {
+                    with_app(|app| {
+                        app.clear_confirm();
+                        app.invalidate();
+                    });
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            let evt = (lparam.0 & 0xFFFF) as u32;
+            match evt {
+                WM_LBUTTONUP => {
+                    with_app(|app| app.toggle_window());
+                }
+                WM_RBUTTONUP => {
+                    show_tray_menu(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = wparam.0 & 0xFFFF;
+            match id {
+                MENU_TOGGLE => with_app(|app| app.toggle_window()),
+                MENU_DRAWER => with_app(|app| {
+                    if !app.visible {
+                        app.show_window();
+                    }
+                    app.handle_action(HitAction::ToggleDrawer);
+                }),
+                MENU_REFRESH => with_app(|app| app.trigger_refresh()),
+                MENU_SETTINGS => with_app(|app| {
+                    if !app.visible {
+                        app.show_window();
+                    }
+                    open_settings_window(app.hwnd, &app.config);
+                }),
+                MENU_OPEN_CONFIG => with_app(|app| open_path_with_shell(&app.config_path)),
+                MENU_EXIT => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            with_app(|app| {
+                if app.hotkey_registered {
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+                }
+                remove_tray_icon(hwnd);
+                if !app.edit_font.is_invalid() {
+                    let _ = DeleteObject(app.edit_font);
+                }
+                if !app.edit_bg_brush.is_invalid() {
+                    let _ = DeleteObject(app.edit_bg_brush);
+                }
+                if !app.tray_icon.is_invalid() {
+                    let _ = DestroyIcon(app.tray_icon);
+                }
+            });
+            APP_STATE.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn paint_app_state(
+    app: &mut AppState,
+    hdc: HDC,
+    px_w: i32,
+    px_h: i32,
+    dpi: u32,
+) -> crate::renderer::LayoutMetrics {
+    let rs = RenderState {
+        theme: app.config.theme_kind(),
+        space_title: &app.space_title,
+        connected: app.connected,
+        hotkey_label: &app.config.hotkey,
+        pinned: app.config.always_on_top,
+        sending: app.sending,
+        loading: app.loading,
+        toast: app.toast.as_ref().map(|(s, e)| (s.as_str(), *e)),
+        quick_tags: &app.config.quick_tags,
+        pending_images: &app.pending_images,
+        drawer_expanded: app.drawer_expanded,
+        day_filter: app.day_filter,
+        memos: &app.memos,
+        expanded_memos: &app.expanded_memos,
+        thumbs: &app.thumbs,
+        confirm_delete_att: app
+            .confirm_delete_att
+            .as_ref()
+            .map(|(m, a)| (m.as_str(), a.as_str())),
+        confirm_delete_memo: app.confirm_delete_memo.as_deref(),
+        scroll_y: app.scroll_y,
+        hover_point: app.hover_point,
+    };
+    app.renderer.paint(hdc, px_w, px_h, dpi, &rs)
+}
+
+fn with_app<F: FnOnce(&mut AppState)>(f: F) {
+    APP_STATE.with(|cell| {
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            if let Some(ref mut app) = *borrow {
+                f(app);
+            }
+        }
+    });
+}
+
+unsafe fn add_tray_icon(hwnd: HWND, icon: HICON, hotkey: &str) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: icon,
+        ..Default::default()
+    };
+    let tip = format!("工作速记 · Memos ({})", hotkey);
+    for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+        *dst = src;
+    }
+    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+unsafe fn update_tray_tooltip(hwnd: HWND, icon: HICON, hotkey: &str) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: icon,
+        ..Default::default()
+    };
+    let tip = format!("工作速记 · Memos ({})", hotkey);
+    for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+        *dst = src;
+    }
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+unsafe fn show_tray_menu(hwnd: HWND) {
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let mut hotkey_label = "Alt+M".to_string();
+    let mut drawer_expanded = false;
+    with_app(|app| {
+        hotkey_label = app.config.hotkey.clone();
+        drawer_expanded = app.drawer_expanded;
+    });
+
+    let item_toggle = make_wide(&format!("显示 / 隐藏 ({})", hotkey_label));
+    let item_drawer = make_wide(if drawer_expanded {
+        "收起今日记录"
+    } else {
+        "展开今日记录"
+    });
+    let item_refresh = make_wide("刷新今日记录");
+    let item_settings = make_wide("设置（服务器 / API / 空间 / 主题）…");
+    let item_config = make_wide("打开配置文件 (config.toml)");
+    let item_exit = make_wide("退出工作速记");
+
+    let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE, pcwstr(&item_toggle));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_DRAWER, pcwstr(&item_drawer));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_REFRESH, pcwstr(&item_refresh));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, pcwstr(&item_settings));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_CONFIG, pcwstr(&item_config));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, pcwstr(&item_exit));
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
+    let _ = DestroyMenu(menu);
+}
+
+fn open_path_with_shell(path: &Path) {
+    let wide = make_wide(&path.to_string_lossy());
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            pcwstr(&wide),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOW,
+        );
+    }
+}
+
+/// Generates a clean 32x32 blue rounded-square memo icon in memory (zero external .ico dependency)
+unsafe fn create_app_icon() -> HICON {
+    const S: usize = 32;
+    let mut pixels = vec![0u8; S * S * 4]; // BGRA
+    for y in 0..S {
+        for x in 0..S {
+            let idx = (y * S + x) * 4;
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            // Rounded square [2..30, 2..30] with radius 7
+            let dx = (fx - 16.0).abs() - 7.0;
+            let dy = (fy - 16.0).abs() - 7.0;
+            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - 7.0;
+            if dist <= 0.5 {
+                let alpha = ((0.5 - dist).clamp(0.0, 1.0) * 255.0) as u8;
+                // White note lines inside the blue badge
+                let is_line = (y >= 9 && y <= 11 && x >= 8 && x <= 23)
+                    || (y >= 15 && y <= 17 && x >= 8 && x <= 23)
+                    || (y >= 21 && y <= 23 && x >= 8 && x <= 18);
+                if is_line {
+                    pixels[idx] = 255;     // B
+                    pixels[idx + 1] = 255; // G
+                    pixels[idx + 2] = 255; // R
+                    pixels[idx + 3] = alpha;
+                } else {
+                    // Crisp royal blue (#2563EB)
+                    pixels[idx] = 0xEB;     // B
+                    pixels[idx + 1] = 0x63; // G
+                    pixels[idx + 2] = 0x25; // R
+                    pixels[idx + 3] = alpha;
+                }
+            }
+        }
+    }
+
+    let color_bmp = CreateBitmap(S as i32, S as i32, 1, 32, Some(pixels.as_ptr() as *const _));
+    let mask_bytes = vec![0u8; S * S / 8];
+    let mask_bmp = CreateBitmap(S as i32, S as i32, 1, 1, Some(mask_bytes.as_ptr() as *const _));
+    let info = ICONINFO {
+        fIcon: true.into(),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask_bmp,
+        hbmColor: color_bmp,
+    };
+    let icon = CreateIconIndirect(&info).unwrap_or_default();
+    let _ = DeleteObject(color_bmp);
+    let _ = DeleteObject(mask_bmp);
+    icon
+}
