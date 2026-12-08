@@ -6,8 +6,10 @@ use crate::clipboard::{
 use crate::config::{AppConfig, ThemeKind};
 use crate::memos::{MemoItem, MemosClient};
 use crate::renderer::{
-    make_wide, pcwstr, rect_contains, CachedThumb, DayFilter, HitAction, HitRegion, RenderState,
-    Renderer, ThemePalette, WINDOW_WIDTH_DIP,
+    make_wide, pcwstr, rect_contains, CachedThumb, DayFilter, DockEdge, HitAction, HitRegion,
+    RenderState, Renderer, ThemePalette, DEFAULT_LIST_HEIGHT_DIP, DOCK_STRIP_THICKNESS_DIP,
+    MAX_EDITOR_HEIGHT_DIP, MAX_WINDOW_WIDTH_DIP, MIN_EDITOR_HEIGHT_DIP, MIN_LIST_HEIGHT_DIP,
+    MIN_WINDOW_WIDTH_DIP,
 };
 use crate::settings_ui::{
     open_settings_window, take_saved_result, WM_APP_SETTINGS_CLOSED,
@@ -26,8 +28,9 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateFontW, CreateSolidBrush, DeleteObject, InvalidateRect, BeginPaint,
-    EndPaint, SetBkColor, SetTextColor, HBRUSH, HDC, HFONT, PAINTSTRUCT,
+    BeginPaint, CreateBitmap, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint,
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SetBkColor, SetTextColor, HBRUSH, HDC,
+    HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL, WM_MOUSELEAVE};
@@ -51,16 +54,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
     TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_WANTRETURN, HICON, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND,
-    IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SM_CXICON,
+    ES_WANTRETURN, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW,
+    IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SM_CXICON,
     SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE,
     WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_PASTE, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE, WS_VSCROLL,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_PAINT, WM_PASTE, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 
 pub const WINDOW_CLASS_NAME: windows::core::PCWSTR = w!("BianxieMemosQuickNoteClass");
@@ -73,14 +77,17 @@ const HOTKEY_ID: i32 = 1001;
 const TRAY_ICON_ID: u32 = 2001;
 const TIMER_TOAST: usize = 3001;
 const TIMER_CONFIRM: usize = 3002;
+const TIMER_DOCK_CHECK: usize = 3003;
 
 const MENU_TOGGLE: usize = 4001;
 const MENU_DRAWER: usize = 4002;
 const MENU_REFRESH: usize = 4003;
 const MENU_AUTOSTART: usize = 4004;
-const MENU_SETTINGS: usize = 4005;
-const MENU_OPEN_CONFIG: usize = 4006;
-const MENU_EXIT: usize = 4007;
+const MENU_AUTOHIDE: usize = 4005;
+const MENU_DOCK_RIGHT: usize = 4006;
+const MENU_SETTINGS: usize = 4007;
+const MENU_OPEN_CONFIG: usize = 4008;
+const MENU_EXIT: usize = 4009;
 
 const EDIT_SUBCLASS_ID: usize = 5001;
 const EDIT_CTRL_ID: isize = 6001;
@@ -132,6 +139,18 @@ struct AppState {
     tracking_mouse: bool,
     last_refresh: Instant,
     hotkey_registered: bool,
+
+    // Dynamic window sizing & edge auto-dock/retract
+    window_width_dip: f32,
+    editor_height_dip: f32,
+    list_height_dip: f32,
+    dock_edge: DockEdge,
+    dock_retracted: bool,
+    unretracted_pos: (i32, i32),
+    in_size_move: bool,
+    settings_open: bool,
+    internal_resize: bool,
+    mouse_outside_ticks: u32,
 }
 
 impl AppState {
@@ -182,6 +201,10 @@ impl AppState {
             connected: self.connected,
             hotkey_label: &self.config.hotkey,
             pinned: self.config.always_on_top,
+            dock_edge: self.dock_edge,
+            dock_retracted: self.dock_retracted,
+            editor_height_dip: self.editor_height_dip,
+            list_height_dip: self.list_height_dip,
             sending: self.sending,
             loading: self.loading,
             toast: self.toast.as_ref().map(|(s, e)| (s.as_str(), *e)),
@@ -207,12 +230,36 @@ impl AppState {
         let rs = self.make_render_state();
         let h_dip = Renderer::compute_desired_height_dip(&rs);
         (
-            (WINDOW_WIDTH_DIP * scale).round() as i32,
+            (self.window_width_dip * scale).round() as i32,
             (h_dip * scale).round() as i32,
         )
     }
 
+    fn current_monitor_work_area(&self) -> RECT {
+        unsafe {
+            let hmon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                return mi.rcWork;
+            }
+            let mut wa = RECT::default();
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut wa as *mut RECT as *mut _),
+                Default::default(),
+            );
+            wa
+        }
+    }
+
     fn sync_window_size_and_edit(&mut self) {
+        if self.dock_retracted {
+            return;
+        }
         let (target_w, target_h) = self.desired_window_px();
         unsafe {
             let mut wr = RECT::default();
@@ -221,27 +268,30 @@ impl AppState {
             let cur_h = wr.bottom - wr.top;
 
             if cur_w != target_w || cur_h != target_h {
-                let mut wa = RECT::default();
-                let _ = SystemParametersInfoW(
-                    SPI_GETWORKAREA,
-                    0,
-                    Some(&mut wa as *mut RECT as *mut _),
-                    Default::default(),
-                );
-                let mut new_x = wr.left;
-                let mut new_y = wr.top;
-                if new_y + target_h > wa.bottom - 8 {
-                    new_y = (wa.bottom - 8 - target_h).max(wa.top + 8);
+                let wa = self.current_monitor_work_area();
+                let mut new_x = match self.dock_edge {
+                    DockEdge::Left => wa.left,
+                    DockEdge::Right => wa.right - target_w,
+                    _ => wr.left,
+                };
+                let mut new_y = match self.dock_edge {
+                    DockEdge::Top => wa.top,
+                    _ => wr.top,
+                };
+                if new_y + target_h > wa.bottom - 4 {
+                    new_y = (wa.bottom - 4 - target_h).max(wa.top);
                 }
-                if new_x + target_w > wa.right - 8 {
-                    new_x = (wa.right - 8 - target_w).max(wa.left + 8);
+                if new_x + target_w > wa.right {
+                    new_x = (wa.right - target_w).max(wa.left);
                 }
                 let z = if self.config.always_on_top {
                     HWND_TOPMOST
                 } else {
                     HWND_NOTOPMOST
                 };
+                self.internal_resize = true;
                 let _ = SetWindowPos(self.hwnd, z, new_x, new_y, target_w, target_h, SWP_NOACTIVATE);
+                self.internal_resize = false;
             }
 
             self.reposition_edit();
@@ -249,9 +299,12 @@ impl AppState {
     }
 
     fn reposition_edit(&self) {
+        if self.dock_retracted {
+            return;
+        }
         let scale = self.dpi as f32 / 96.0;
         let rs = self.make_render_state();
-        let er = Renderer::compute_edit_rect_dip(&rs, WINDOW_WIDTH_DIP);
+        let er = Renderer::compute_edit_rect_dip(&rs, self.window_width_dip);
         unsafe {
             if !self.edit_hwnd.is_invalid() {
                 let _ = MoveWindow(
@@ -263,6 +316,241 @@ impl AppState {
                     true,
                 );
             }
+        }
+    }
+
+    fn has_unsaved_input(&self) -> bool {
+        if !self.pending_images.is_empty() {
+            return true;
+        }
+        unsafe { GetWindowTextLengthW(self.edit_hwnd) > 0 }
+    }
+
+    fn update_dock_timer(&mut self) {
+        unsafe {
+            if self.visible
+                && !self.dock_retracted
+                && self.dock_edge != DockEdge::None
+                && self.config.auto_hide_edge
+            {
+                SetTimer(self.hwnd, TIMER_DOCK_CHECK, 250, None);
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_DOCK_CHECK);
+            }
+        }
+    }
+
+    fn snap_to_edge_if_close(&mut self, notify: bool) {
+        if !self.config.auto_hide_edge || self.dock_retracted {
+            return;
+        }
+        unsafe {
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+            let w = wr.right - wr.left;
+            let h = wr.bottom - wr.top;
+            let wa = self.current_monitor_work_area();
+            let snap_margin = ((22.0 * self.dpi as f32) / 96.0).round() as i32;
+
+            let prev_edge = self.dock_edge;
+            let (new_edge, nx, ny) = if wr.left <= wa.left + snap_margin {
+                (DockEdge::Left, wa.left, wr.top.clamp(wa.top, (wa.bottom - h).max(wa.top)))
+            } else if wr.right >= wa.right - snap_margin {
+                (DockEdge::Right, wa.right - w, wr.top.clamp(wa.top, (wa.bottom - h).max(wa.top)))
+            } else if wr.top <= wa.top + snap_margin {
+                (DockEdge::Top, wr.left.clamp(wa.left, (wa.right - w).max(wa.left)), wa.top)
+            } else {
+                (DockEdge::None, wr.left, wr.top)
+            };
+
+            self.dock_edge = new_edge;
+            self.mouse_outside_ticks = 0;
+
+            if new_edge != DockEdge::None && (nx != wr.left || ny != wr.top) {
+                let z = if self.config.always_on_top {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                };
+                self.internal_resize = true;
+                let _ = SetWindowPos(self.hwnd, z, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                self.internal_resize = false;
+            }
+            self.update_dock_timer();
+
+            if notify && new_edge != DockEdge::None && new_edge != prev_edge {
+                let side = match new_edge {
+                    DockEdge::Left => "左侧",
+                    DockEdge::Right => "右侧",
+                    DockEdge::Top => "顶部",
+                    DockEdge::None => "",
+                };
+                self.show_toast(format!("已靠{}吸附（无输入时移开自动收起）", side), false);
+            }
+        }
+    }
+
+    fn dock_to_right_now(&mut self) {
+        if self.dock_retracted {
+            self.unretract_from_edge(false);
+        }
+        let wa = self.current_monitor_work_area();
+        let (w, h) = self.desired_window_px();
+        let nx = wa.right - w;
+        let ny = wa.top + ((wa.bottom - wa.top) - h) / 3;
+        self.dock_edge = DockEdge::Right;
+        self.config.auto_hide_edge = true;
+        let _ = self.config.save(&self.config_path);
+        unsafe {
+            let z = if self.config.always_on_top {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            self.internal_resize = true;
+            let _ = SetWindowPos(self.hwnd, z, nx, ny, w, h, SWP_SHOWWINDOW);
+            self.internal_resize = false;
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(self.edit_hwnd);
+        }
+        self.visible = true;
+        self.mouse_outside_ticks = 0;
+        self.reposition_edit();
+        self.update_dock_timer();
+        self.show_toast("已靠右边缘吸附（无输入时移开自动收起）", false);
+    }
+
+    fn retract_to_edge(&mut self) {
+        if self.dock_retracted || self.dock_edge == DockEdge::None {
+            return;
+        }
+        unsafe {
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+            let cur_w = wr.right - wr.left;
+            let cur_h = wr.bottom - wr.top;
+            self.unretracted_pos = (wr.left, wr.top);
+
+            let wa = self.current_monitor_work_area();
+            let scale = self.dpi as f32 / 96.0;
+            let thick = (DOCK_STRIP_THICKNESS_DIP * scale).round() as i32;
+            let strip_len = (140.0 * scale).round() as i32;
+
+            let (sx, sy, sw, sh) = match self.dock_edge {
+                DockEdge::Left => {
+                    let sh = strip_len.min(cur_h);
+                    let sy = (wr.top + (cur_h - sh) / 2).clamp(wa.top, (wa.bottom - sh).max(wa.top));
+                    (wa.left, sy, thick, sh)
+                }
+                DockEdge::Right => {
+                    let sh = strip_len.min(cur_h);
+                    let sy = (wr.top + (cur_h - sh) / 2).clamp(wa.top, (wa.bottom - sh).max(wa.top));
+                    (wa.right - thick, sy, thick, sh)
+                }
+                DockEdge::Top => {
+                    let sw = strip_len.min(cur_w);
+                    let sx = (wr.left + (cur_w - sw) / 2).clamp(wa.left, (wa.right - sw).max(wa.left));
+                    (sx, wa.top, sw, thick)
+                }
+                DockEdge::None => return,
+            };
+
+            self.dock_retracted = true;
+            self.hover_point = None;
+            self.clear_confirm();
+            let _ = KillTimer(self.hwnd, TIMER_DOCK_CHECK);
+            let _ = ShowWindow(self.edit_hwnd, SW_HIDE);
+
+            self.internal_resize = true;
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, sx, sy, sw, sh, SWP_NOACTIVATE);
+            self.internal_resize = false;
+            self.invalidate();
+        }
+    }
+
+    fn unretract_from_edge(&mut self, activate_focus: bool) {
+        if !self.dock_retracted {
+            return;
+        }
+        self.dock_retracted = false;
+        self.mouse_outside_ticks = 0;
+
+        let wa = self.current_monitor_work_area();
+        let (w, h) = self.desired_window_px();
+        let (ux, uy) = self.unretracted_pos;
+
+        let (nx, ny) = match self.dock_edge {
+            DockEdge::Left => (wa.left, uy.clamp(wa.top, (wa.bottom - h).max(wa.top))),
+            DockEdge::Right => (wa.right - w, uy.clamp(wa.top, (wa.bottom - h).max(wa.top))),
+            DockEdge::Top => (ux.clamp(wa.left, (wa.right - w).max(wa.left)), wa.top),
+            DockEdge::None => (ux, uy),
+        };
+
+        unsafe {
+            let z = if self.config.always_on_top {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            self.internal_resize = true;
+            let flags = if activate_focus { SWP_SHOWWINDOW } else { SWP_NOACTIVATE | SWP_SHOWWINDOW };
+            let _ = SetWindowPos(self.hwnd, z, nx, ny, w, h, flags);
+            self.internal_resize = false;
+            let _ = ShowWindow(self.edit_hwnd, SW_SHOW);
+            self.reposition_edit();
+            if activate_focus {
+                let _ = SetForegroundWindow(self.hwnd);
+                let _ = SetFocus(self.edit_hwnd);
+            }
+        }
+        self.update_dock_timer();
+        self.invalidate();
+
+        if self.last_refresh.elapsed().as_secs() > 45 && !self.loading {
+            self.trigger_refresh();
+        }
+    }
+
+    fn on_dock_check_tick(&mut self) {
+        if !self.visible
+            || self.dock_retracted
+            || self.dock_edge == DockEdge::None
+            || !self.config.auto_hide_edge
+            || self.in_size_move
+            || self.settings_open
+            || self.sending
+        {
+            self.mouse_outside_ticks = 0;
+            return;
+        }
+
+        // Core rule: if user has typed text or pasted images, NEVER auto-retract!
+        if self.has_unsaved_input() {
+            self.mouse_outside_ticks = 0;
+            return;
+        }
+
+        unsafe {
+            let mut pt = POINT::default();
+            let mut wr = RECT::default();
+            if GetCursorPos(&mut pt).is_ok() && GetWindowRect(self.hwnd, &mut wr).is_ok() {
+                let margin = 8;
+                let inside = pt.x >= wr.left - margin
+                    && pt.x <= wr.right + margin
+                    && pt.y >= wr.top - margin
+                    && pt.y <= wr.bottom + margin;
+                if inside {
+                    self.mouse_outside_ticks = 0;
+                    return;
+                }
+            }
+        }
+
+        self.mouse_outside_ticks += 1;
+        if self.mouse_outside_ticks >= 3 {
+            self.mouse_outside_ticks = 0;
+            self.retract_to_edge();
         }
     }
 
@@ -290,6 +578,11 @@ impl AppState {
     }
 
     fn show_window(&mut self) {
+        if self.dock_retracted {
+            self.unretract_from_edge(true);
+            self.visible = true;
+            return;
+        }
         unsafe {
             let z = if self.config.always_on_top {
                 HWND_TOPMOST
@@ -298,11 +591,14 @@ impl AppState {
             };
             let _ = SetWindowPos(self.hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
             let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = ShowWindow(self.edit_hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
             let _ = SetFocus(self.edit_hwnd);
         }
         self.visible = true;
+        self.mouse_outside_ticks = 0;
         self.sync_window_size_and_edit();
+        self.update_dock_timer();
         self.invalidate();
 
         // Silently refresh if last sync was > 45 seconds ago
@@ -313,9 +609,11 @@ impl AppState {
 
     fn hide_window(&mut self) {
         unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_DOCK_CHECK);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         self.visible = false;
+        self.dock_retracted = false;
         self.hover_point = None;
         self.clear_confirm();
         // Free backbuffer bitmap while hidden to keep idle RAM ultra low (~4-7 MB)
@@ -323,10 +621,17 @@ impl AppState {
     }
 
     fn toggle_window(&mut self) {
-        if self.visible {
-            self.hide_window();
-        } else {
+        if !self.visible {
             self.show_window();
+        } else if self.dock_retracted {
+            self.unretract_from_edge(true);
+        } else if self.dock_edge != DockEdge::None
+            && self.config.auto_hide_edge
+            && !self.has_unsaved_input()
+        {
+            self.retract_to_edge();
+        } else {
+            self.hide_window();
         }
     }
 
@@ -479,6 +784,7 @@ impl AppState {
                 );
             },
             HitAction::OpenSettings => {
+                self.settings_open = true;
                 open_settings_window(self.hwnd, &self.config);
             }
             HitAction::CycleTheme => {
@@ -800,6 +1106,13 @@ pub fn run(config: AppConfig, config_path: PathBuf, needs_setup: bool) -> Result
 
         let start_minimized = config.start_minimized;
 
+        let init_width = config
+            .window_width
+            .clamp(MIN_WINDOW_WIDTH_DIP, MAX_WINDOW_WIDTH_DIP);
+        let init_editor_h = config
+            .editor_height
+            .clamp(MIN_EDITOR_HEIGHT_DIP, MAX_EDITOR_HEIGHT_DIP);
+
         let mut app = AppState {
             config,
             config_path,
@@ -835,6 +1148,16 @@ pub fn run(config: AppConfig, config_path: PathBuf, needs_setup: bool) -> Result
             tracking_mouse: false,
             last_refresh: Instant::now(),
             hotkey_registered,
+            window_width_dip: init_width,
+            editor_height_dip: init_editor_h,
+            list_height_dip: DEFAULT_LIST_HEIGHT_DIP,
+            dock_edge: DockEdge::None,
+            dock_retracted: false,
+            unretracted_pos: (0, 0),
+            in_size_move: false,
+            settings_open: needs_setup,
+            internal_resize: false,
+            mouse_outside_ticks: 0,
         };
 
         app.sync_edit_style();
@@ -1010,7 +1333,16 @@ unsafe extern "system" fn wnd_proc(
                     app.config.api_token = res.api_token;
                     app.config.space_uid = res.space_uid;
                     app.config.hotkey = res.hotkey;
+                    app.config.auto_hide_edge = res.auto_hide_edge;
                     app.config.set_theme(res.theme);
+
+                    if !res.auto_hide_edge {
+                        app.dock_edge = DockEdge::None;
+                        if app.dock_retracted {
+                            app.unretract_from_edge(false);
+                        }
+                    }
+                    app.update_dock_timer();
 
                     if let Err(e) = app.config.save(&app.config_path) {
                         app.show_toast(e, true);
@@ -1062,6 +1394,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_SETTINGS_CLOSED => {
             with_app(|app| {
+                app.settings_open = false;
                 let _ = SetFocus(app.edit_hwnd);
                 app.invalidate();
             });
@@ -1110,8 +1443,105 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
-        WM_SIZE => {
+        WM_NCHITTEST => {
+            let mut hit = HTCLIENT;
+            let x_scr = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y_scr = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             with_app(|app| {
+                if app.dock_retracted {
+                    hit = HTCLIENT;
+                    return;
+                }
+                let mut wr = RECT::default();
+                if GetWindowRect(hwnd, &mut wr).is_ok() {
+                    let b = ((6.0 * app.dpi as f32) / 96.0).round() as i32;
+                    let on_left = x_scr >= wr.left && x_scr < wr.left + b;
+                    let on_right = x_scr <= wr.right && x_scr > wr.right - b;
+                    let on_top = y_scr >= wr.top && y_scr < wr.top + b;
+                    let on_bottom = y_scr <= wr.bottom && y_scr > wr.bottom - b;
+
+                    hit = match (on_left, on_right, on_top, on_bottom) {
+                        (true, _, true, _) => HTTOPLEFT,
+                        (_, true, true, _) => HTTOPRIGHT,
+                        (true, _, _, true) => HTBOTTOMLEFT,
+                        (_, true, _, true) => HTBOTTOMRIGHT,
+                        (true, _, _, _) => HTLEFT,
+                        (_, true, _, _) => HTRIGHT,
+                        (_, _, true, _) => HTTOP,
+                        (_, _, _, true) => HTBOTTOM,
+                        _ => HTCLIENT,
+                    };
+                }
+            });
+            LRESULT(hit as isize)
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = lparam.0 as *mut MINMAXINFO;
+            if !mmi.is_null() {
+                with_app(|app| {
+                    if app.dock_retracted {
+                        return;
+                    }
+                    let scale = app.dpi as f32 / 96.0;
+                    let rs = app.make_render_state();
+                    let overhead = Renderer::compute_base_overhead_dip(&rs);
+                    let min_h_dip = if app.drawer_expanded {
+                        overhead + app.editor_height_dip + MIN_LIST_HEIGHT_DIP
+                    } else {
+                        overhead + MIN_EDITOR_HEIGHT_DIP
+                    };
+                    (*mmi).ptMinTrackSize.x = (MIN_WINDOW_WIDTH_DIP * scale).round() as i32;
+                    (*mmi).ptMinTrackSize.y = (min_h_dip * scale).round() as i32;
+                    (*mmi).ptMaxTrackSize.x = (MAX_WINDOW_WIDTH_DIP * scale).round() as i32;
+                });
+            }
+            LRESULT(0)
+        }
+        WM_ENTERSIZEMOVE => {
+            with_app(|app| {
+                app.in_size_move = true;
+                app.mouse_outside_ticks = 0;
+            });
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            with_app(|app| {
+                app.in_size_move = false;
+                if !app.dock_retracted {
+                    let changed = (app.config.window_width - app.window_width_dip).abs() > 1.0
+                        || (app.config.editor_height - app.editor_height_dip).abs() > 1.0;
+                    if changed {
+                        app.config.window_width = app.window_width_dip;
+                        app.config.editor_height = app.editor_height_dip;
+                        let _ = app.config.save(&app.config_path);
+                    }
+                    app.snap_to_edge_if_close(true);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            let px_w = (lparam.0 & 0xFFFF) as i16 as i32;
+            let px_h = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            with_app(|app| {
+                if !app.internal_resize && !app.dock_retracted && px_w > 0 && px_h > 0 {
+                    let scale = app.dpi as f32 / 96.0;
+                    let w_dip = (px_w as f32 / scale).clamp(MIN_WINDOW_WIDTH_DIP, MAX_WINDOW_WIDTH_DIP);
+                    let h_dip = px_h as f32 / scale;
+                    app.window_width_dip = w_dip;
+
+                    let overhead = {
+                        let rs = app.make_render_state();
+                        Renderer::compute_base_overhead_dip(&rs)
+                    };
+                    if app.drawer_expanded {
+                        app.list_height_dip = (h_dip - overhead - app.editor_height_dip)
+                            .clamp(MIN_LIST_HEIGHT_DIP, 720.0);
+                    } else {
+                        app.editor_height_dip = (h_dip - overhead)
+                            .clamp(MIN_EDITOR_HEIGHT_DIP, MAX_EDITOR_HEIGHT_DIP);
+                    }
+                }
                 app.reposition_edit();
                 app.invalidate();
             });
@@ -1139,6 +1569,11 @@ unsafe extern "system" fn wnd_proc(
             let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
             let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             with_app(|app| {
+                if app.dock_retracted {
+                    app.unretract_from_edge(false);
+                    return;
+                }
+                app.mouse_outside_ticks = 0;
                 if !app.tracking_mouse {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1164,6 +1599,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 != HTCLIENT {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
             let mut handled = false;
             with_app(|app| {
                 if let Some((hx, hy)) = app.hover_point {
@@ -1191,6 +1629,10 @@ unsafe extern "system" fn wnd_proc(
             let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
             let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             with_app(|app| {
+                if app.dock_retracted {
+                    app.unretract_from_edge(true);
+                    return;
+                }
                 let scale = app.dpi as f32 / 96.0;
                 let x = x_px / scale;
                 let y = y_px / scale;
@@ -1253,6 +1695,9 @@ unsafe extern "system" fn wnd_proc(
                         app.invalidate();
                     });
                 }
+                TIMER_DOCK_CHECK => {
+                    with_app(|app| app.on_dock_check_tick());
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -1295,10 +1740,35 @@ unsafe extern "system" fn wnd_proc(
                         Err(e) => app.show_toast(e, true),
                     }
                 }),
+                MENU_AUTOHIDE => with_app(|app| {
+                    app.config.auto_hide_edge = !app.config.auto_hide_edge;
+                    let _ = app.config.save(&app.config_path);
+                    if !app.config.auto_hide_edge {
+                        app.dock_edge = DockEdge::None;
+                        if app.dock_retracted {
+                            app.unretract_from_edge(false);
+                        }
+                    } else {
+                        app.snap_to_edge_if_close(false);
+                    }
+                    app.update_dock_timer();
+                    app.show_toast(
+                        if app.config.auto_hide_edge {
+                            "已开启靠边自动收起"
+                        } else {
+                            "已关闭靠边自动收起"
+                        },
+                        false,
+                    );
+                }),
+                MENU_DOCK_RIGHT => with_app(|app| {
+                    app.dock_to_right_now();
+                }),
                 MENU_SETTINGS => with_app(|app| {
                     if !app.visible {
                         app.show_window();
                     }
+                    app.settings_open = true;
                     open_settings_window(app.hwnd, &app.config);
                 }),
                 MENU_OPEN_CONFIG => with_app(|app| open_path_with_shell(&app.config_path)),
@@ -1348,6 +1818,10 @@ fn paint_app_state(
         connected: app.connected,
         hotkey_label: &app.config.hotkey,
         pinned: app.config.always_on_top,
+        dock_edge: app.dock_edge,
+        dock_retracted: app.dock_retracted,
+        editor_height_dip: app.editor_height_dip,
+        list_height_dip: app.list_height_dip,
         sending: app.sending,
         loading: app.loading,
         toast: app.toast.as_ref().map(|(s, e)| (s.as_str(), *e)),
@@ -1429,9 +1903,11 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     };
     let mut hotkey_label = "Alt+M".to_string();
     let mut drawer_expanded = false;
+    let mut auto_hide_edge = true;
     with_app(|app| {
         hotkey_label = app.config.hotkey.clone();
         drawer_expanded = app.drawer_expanded;
+        auto_hide_edge = app.config.auto_hide_edge;
     });
 
     let item_toggle = make_wide(&format!("显示 / 隐藏 ({})", hotkey_label));
@@ -1441,6 +1917,8 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         "展开今日记录"
     });
     let item_refresh = make_wide("刷新今日记录");
+    let item_dock_right = make_wide("吸附到屏幕右侧边缘");
+    let item_autohide = make_wide("靠边自动收起（未输入时）");
     let item_autostart = make_wide("开机自动启动");
     let item_settings = make_wide("设置（服务器 / API / 空间 / 主题）…");
     let item_config = make_wide("打开配置文件 (config.toml)");
@@ -1452,14 +1930,18 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         } else {
             MF_UNCHECKED
         };
+    let autohide_flags = MF_STRING | if auto_hide_edge { MF_CHECKED } else { MF_UNCHECKED };
 
     let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE, pcwstr(&item_toggle));
     let _ = AppendMenuW(menu, MF_STRING, MENU_DRAWER, pcwstr(&item_drawer));
     let _ = AppendMenuW(menu, MF_STRING, MENU_REFRESH, pcwstr(&item_refresh));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, MENU_DOCK_RIGHT, pcwstr(&item_dock_right));
+    let _ = AppendMenuW(menu, autohide_flags, MENU_AUTOHIDE, pcwstr(&item_autohide));
     let _ = AppendMenuW(menu, autostart_flags, MENU_AUTOSTART, pcwstr(&item_autostart));
     let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, pcwstr(&item_settings));
     let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_CONFIG, pcwstr(&item_config));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, pcwstr(&item_exit));
 
     let mut pt = POINT::default();

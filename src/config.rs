@@ -81,6 +81,12 @@ pub struct AppConfig {
     pub theme: String,
     #[serde(default = "default_true")]
     pub always_on_top: bool,
+    #[serde(default = "default_true")]
+    pub auto_hide_edge: bool,
+    #[serde(default = "default_window_width")]
+    pub window_width: f32,
+    #[serde(default = "default_editor_height")]
+    pub editor_height: f32,
     #[serde(default)]
     pub start_minimized: bool,
     #[serde(default = "default_quick_tags")]
@@ -99,6 +105,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_window_width() -> f32 {
+    444.0
+}
+
+fn default_editor_height() -> f32 {
+    92.0
+}
+
 fn default_quick_tags() -> Vec<String> {
     vec!["#AI对话".to_string(), "#工作".to_string()]
 }
@@ -112,6 +126,9 @@ impl Default for AppConfig {
             hotkey: default_hotkey(),
             theme: default_theme(),
             always_on_top: true,
+            auto_hide_edge: true,
+            window_width: default_window_width(),
+            editor_height: default_editor_height(),
             start_minimized: false,
             quick_tags: default_quick_tags(),
         }

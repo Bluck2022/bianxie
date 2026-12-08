@@ -38,6 +38,7 @@ const ID_EDIT_SPACE: isize = 7004;
 const ID_EDIT_HOTKEY: isize = 7005;
 const ID_RADIO_THEME_BASE: isize = 7010; // 7010..=7013
 const ID_CHK_AUTOSTART: isize = 7015;
+const ID_CHK_AUTOHIDE: isize = 7016;
 const ID_BTN_SAVE: isize = 7020;
 const ID_BTN_CANCEL: isize = 7021;
 
@@ -49,6 +50,7 @@ pub struct SettingsResult {
     pub hotkey: String,
     pub theme: ThemeKind,
     pub autostart: bool,
+    pub auto_hide_edge: bool,
 }
 
 struct SettingsState {
@@ -63,6 +65,7 @@ struct SettingsState {
     edit_hotkey: HWND,
     radios: [HWND; 4],
     chk_autostart: HWND,
+    chk_autohide: HWND,
     token_visible: bool,
     original_theme: ThemeKind,
     selected_theme: ThemeKind,
@@ -136,7 +139,7 @@ pub fn open_settings_window(owner: HWND, cfg: &AppConfig) {
         let s = |v: i32| -> i32 { ((v as f32) * (dpi as f32 / 96.0)).round() as i32 };
 
         let win_w = s(420);
-        let win_h = s(428);
+        let win_h = s(456);
 
         // Center over owner window (clamped to screen work area)
         let mut or = RECT::default();
@@ -357,7 +360,29 @@ pub fn open_settings_window(owner: HWND, cfg: &AppConfig) {
         if is_autostart_enabled() {
             SendMessageW(chk_autostart, BM_SETCHECK, WPARAM(1), LPARAM(0));
         }
-        cur_y += s(36);
+        cur_y += s(28);
+
+        let edge_lbl = make_wide("靠边自动吸附，且未输入内容时自动收起");
+        let chk_autohide = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            pcwstr(&edge_lbl),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            pad_x,
+            cur_y,
+            field_w,
+            s(24),
+            hwnd,
+            HMENU(ID_CHK_AUTOHIDE as *mut _),
+            hinstance,
+            None,
+        )
+        .unwrap_or_default();
+        SendMessageW(chk_autohide, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        if cfg.auto_hide_edge {
+            SendMessageW(chk_autohide, BM_SETCHECK, WPARAM(1), LPARAM(0));
+        }
+        cur_y += s(34);
 
         // 6. Save / Cancel buttons
         let btn_w = s(106);
@@ -400,6 +425,7 @@ pub fn open_settings_window(owner: HWND, cfg: &AppConfig) {
             edit_hotkey,
             radios,
             chk_autostart,
+            chk_autohide,
             token_visible: false,
             original_theme: cur_theme,
             selected_theme: cur_theme,
@@ -494,6 +520,8 @@ unsafe extern "system" fn settings_wnd_proc(
 
                             let autostart =
                                 SendMessageW(st.chk_autostart, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1;
+                            let auto_hide_edge =
+                                SendMessageW(st.chk_autohide, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1;
 
                             PENDING_RESULT.with(|p| {
                                 *p.borrow_mut() = Some(SettingsResult {
@@ -503,6 +531,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     hotkey,
                                     theme: st.selected_theme,
                                     autostart,
+                                    auto_hide_edge,
                                 });
                             });
                             st.saved = true;

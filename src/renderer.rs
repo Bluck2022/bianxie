@@ -31,10 +31,23 @@ use windows::Win32::Graphics::Gdi::{
     HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 
-pub const WINDOW_WIDTH_DIP: f32 = 444.0;
+pub const MIN_WINDOW_WIDTH_DIP: f32 = 360.0;
+pub const MAX_WINDOW_WIDTH_DIP: f32 = 960.0;
+pub const MIN_EDITOR_HEIGHT_DIP: f32 = 72.0;
+pub const MAX_EDITOR_HEIGHT_DIP: f32 = 520.0;
 pub const HEADER_HEIGHT_DIP: f32 = 42.0;
 pub const DRAWER_BAR_HEIGHT_DIP: f32 = 42.0;
-pub const EXPANDED_LIST_HEIGHT_DIP: f32 = 316.0;
+pub const DEFAULT_LIST_HEIGHT_DIP: f32 = 316.0;
+pub const MIN_LIST_HEIGHT_DIP: f32 = 160.0;
+pub const DOCK_STRIP_THICKNESS_DIP: f32 = 8.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockEdge {
+    None,
+    Left,
+    Right,
+    Top,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DayFilter {
@@ -88,6 +101,10 @@ pub struct RenderState<'a> {
     pub connected: bool,
     pub hotkey_label: &'a str,
     pub pinned: bool,
+    pub dock_edge: DockEdge,
+    pub dock_retracted: bool,
+    pub editor_height_dip: f32,
+    pub list_height_dip: f32,
     pub sending: bool,
     pub loading: bool,
     pub toast: Option<(&'a str, bool)>, // (message, is_error)
@@ -368,14 +385,20 @@ impl Renderer {
         }
     }
 
-    /// Computes exact composer height & target window height in DIPs.
-    pub fn compute_desired_height_dip(state: &RenderState<'_>) -> f32 {
+    /// Computes non-editor fixed height overhead in DIPs (header + toast + composer chrome + thumbs + drawer bar).
+    pub fn compute_base_overhead_dip(state: &RenderState<'_>) -> f32 {
         let toast_h = if state.toast.is_some() { 26.0 } else { 0.0 };
         let thumbs_h = if state.pending_images.is_empty() { 0.0 } else { 54.0 };
-        let composer_h = 12.0 + 110.0 + thumbs_h + 38.0 + 12.0; // pad + hint + edit + thumbs + toolbar + pad
-        let base_h = HEADER_HEIGHT_DIP + toast_h + composer_h + DRAWER_BAR_HEIGHT_DIP + 2.0;
+        // composer: top pad 12 + hint 24 + edit_h + bottom gap 6 + thumbs_h + toolbar 38 + bottom pad 12
+        let composer_chrome = 12.0 + 24.0 + 6.0 + thumbs_h + 38.0 + 12.0;
+        HEADER_HEIGHT_DIP + toast_h + composer_chrome + DRAWER_BAR_HEIGHT_DIP + 2.0
+    }
+
+    /// Computes exact target window height in DIPs.
+    pub fn compute_desired_height_dip(state: &RenderState<'_>) -> f32 {
+        let base_h = Self::compute_base_overhead_dip(state) + state.editor_height_dip;
         if state.drawer_expanded {
-            base_h + EXPANDED_LIST_HEIGHT_DIP
+            base_h + state.list_height_dip
         } else {
             base_h
         }
@@ -389,7 +412,7 @@ impl Renderer {
             left: 12.0 + 10.0,
             top,
             right: (width_dip - 12.0 - 10.0).max(120.0),
-            bottom: top + 82.0,
+            bottom: top + state.editor_height_dip,
         }
     }
 
@@ -442,6 +465,62 @@ impl Renderer {
             let brush = |color: D2D1_COLOR_F| -> Option<ID2D1SolidColorBrush> {
                 self.target.CreateSolidColorBrush(&color, None).ok()
             };
+
+            // If retracted to a screen edge, paint a sleek accent-colored edge handle strip!
+            if state.dock_retracted {
+                let b_acc = brush(palette.accent);
+                let b_w = brush(rgba(255, 255, 255, 0.85));
+                let full_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 0.5,
+                        top: 0.5,
+                        right: (width_dip - 0.5).max(2.0),
+                        bottom: (height_dip - 0.5).max(2.0),
+                    },
+                    radiusX: 3.5,
+                    radiusY: 3.5,
+                };
+                if let Some(ref b) = b_acc {
+                    self.target.FillRoundedRectangle(&full_rr, b);
+                }
+                if let Some(ref b) = b_w {
+                    let cx = width_dip * 0.5;
+                    let cy = height_dip * 0.5;
+                    match state.dock_edge {
+                        DockEdge::Top => {
+                            for dx in [-10.0f32, 0.0, 10.0] {
+                                self.target.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: D2D_POINT_2F { x: cx + dx, y: cy },
+                                        radiusX: 1.5,
+                                        radiusY: 1.5,
+                                    },
+                                    b,
+                                );
+                            }
+                        }
+                        _ => {
+                            for dy in [-12.0f32, 0.0, 12.0] {
+                                self.target.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: D2D_POINT_2F { x: cx, y: cy + dy },
+                                        radiusX: 1.5,
+                                        radiusY: 1.5,
+                                    },
+                                    b,
+                                );
+                            }
+                        }
+                    }
+                }
+                let _ = self.target.EndDraw(None, None);
+                let _ = BitBlt(hdc, 0, 0, px_w, px_h, self.mem_dc, 0, 0, SRCCOPY);
+                return LayoutMetrics {
+                    timeline_viewport_rect,
+                    max_scroll_y,
+                    hits,
+                };
+            }
 
             let b_header = brush(palette.header_bg);
             let b_card = brush(palette.card_bg);
@@ -685,11 +764,12 @@ impl Renderer {
 
             // 3. Composer Card
             let thumbs_h = if state.pending_images.is_empty() { 0.0 } else { 54.0 };
+            let edit_area_h = 24.0 + state.editor_height_dip + 6.0;
             let composer_rect = D2D_RECT_F {
                 left: 12.0,
                 top: cur_y + 12.0,
                 right: width_dip - 12.0,
-                bottom: cur_y + 12.0 + 110.0 + thumbs_h + 38.0,
+                bottom: cur_y + 12.0 + edit_area_h + thumbs_h + 38.0,
             };
             let composer_rr = D2D1_ROUNDED_RECT {
                 rect: composer_rect,
@@ -705,7 +785,7 @@ impl Renderer {
             if let Some(ref b) = b_muted {
                 draw_text(
                     &self.target,
-                    "粘贴 AI 对话或截图 (Ctrl+V) · Ctrl+Enter 发送 · Esc 隐藏",
+                    "粘贴 AI 对话或截图 (Ctrl+V) · 边缘可拉宽拉长 · 靠边自动收起",
                     &self.fmt_tiny,
                     D2D_RECT_F {
                         left: composer_rect.left + 10.0,
@@ -719,7 +799,7 @@ impl Renderer {
 
             // Pending images strip (above composer toolbar)
             if !state.pending_images.is_empty() {
-                let strip_top = composer_rect.top + 110.0;
+                let strip_top = composer_rect.top + edit_area_h;
                 let mut tx = composer_rect.left + 10.0;
                 for img in state.pending_images {
                     if tx + 64.0 > composer_rect.right - 8.0 {
