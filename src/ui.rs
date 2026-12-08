@@ -1,3 +1,4 @@
+use crate::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::clipboard::{
     copy_text_to_clipboard, load_image_from_path, pick_image_files, try_read_clipboard_images,
     PendingImage,
@@ -51,7 +52,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
     TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, ES_AUTOVSCROLL, ES_MULTILINE,
     ES_WANTRETURN, HICON, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND,
-    IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MSG, SM_CXICON,
+    IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, SM_CXICON,
     SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE,
     WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
@@ -75,9 +77,10 @@ const TIMER_CONFIRM: usize = 3002;
 const MENU_TOGGLE: usize = 4001;
 const MENU_DRAWER: usize = 4002;
 const MENU_REFRESH: usize = 4003;
-const MENU_SETTINGS: usize = 4004;
-const MENU_OPEN_CONFIG: usize = 4005;
-const MENU_EXIT: usize = 4006;
+const MENU_AUTOSTART: usize = 4004;
+const MENU_SETTINGS: usize = 4005;
+const MENU_OPEN_CONFIG: usize = 4006;
+const MENU_EXIT: usize = 4007;
 
 const EDIT_SUBCLASS_ID: usize = 5001;
 const EDIT_CTRL_ID: isize = 6001;
@@ -1014,6 +1017,8 @@ unsafe extern "system" fn wnd_proc(
                         return;
                     }
 
+                    let autostart_err = set_autostart_enabled(res.autostart).err();
+
                     if hotkey_changed {
                         if app.hotkey_registered {
                             let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
@@ -1038,7 +1043,9 @@ unsafe extern "system" fn wnd_proc(
                         space_name: app.config.space_resource_name(),
                     });
 
-                    if !app.hotkey_registered {
+                    if let Some(err) = autostart_err {
+                        app.show_toast(err, true);
+                    } else if !app.hotkey_registered {
                         app.show_toast(
                             format!("已保存，但快捷键 {} 被占用", app.config.hotkey),
                             true,
@@ -1274,6 +1281,20 @@ unsafe extern "system" fn wnd_proc(
                     app.handle_action(HitAction::ToggleDrawer);
                 }),
                 MENU_REFRESH => with_app(|app| app.trigger_refresh()),
+                MENU_AUTOSTART => with_app(|app| {
+                    let target = !is_autostart_enabled();
+                    match set_autostart_enabled(target) {
+                        Ok(()) => app.show_toast(
+                            if target {
+                                "已开启开机自动启动（静默驻留托盘）"
+                            } else {
+                                "已关闭开机自动启动"
+                            },
+                            false,
+                        ),
+                        Err(e) => app.show_toast(e, true),
+                    }
+                }),
                 MENU_SETTINGS => with_app(|app| {
                     if !app.visible {
                         app.show_window();
@@ -1420,14 +1441,23 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         "展开今日记录"
     });
     let item_refresh = make_wide("刷新今日记录");
+    let item_autostart = make_wide("开机自动启动");
     let item_settings = make_wide("设置（服务器 / API / 空间 / 主题）…");
     let item_config = make_wide("打开配置文件 (config.toml)");
     let item_exit = make_wide("退出工作速记");
+
+    let autostart_flags = MF_STRING
+        | if is_autostart_enabled() {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
 
     let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE, pcwstr(&item_toggle));
     let _ = AppendMenuW(menu, MF_STRING, MENU_DRAWER, pcwstr(&item_drawer));
     let _ = AppendMenuW(menu, MF_STRING, MENU_REFRESH, pcwstr(&item_refresh));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, autostart_flags, MENU_AUTOSTART, pcwstr(&item_autostart));
     let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, pcwstr(&item_settings));
     let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_CONFIG, pcwstr(&item_config));
     let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, pcwstr(&item_exit));

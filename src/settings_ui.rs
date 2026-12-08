@@ -1,3 +1,4 @@
+use crate::autostart::is_autostart_enabled;
 use crate::config::{AppConfig, ThemeKind};
 use crate::renderer::{make_wide, pcwstr};
 use std::cell::RefCell;
@@ -15,7 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadImageW, MessageBoxW, PostMessageW,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, BM_GETCHECK, BM_SETCHECK, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
+    SystemParametersInfoW, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON,
+    BS_DEFPUSHBUTTON,
     BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_PASSWORD, HICON, HMENU,
     HWND_TOPMOST, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONWARNING, MB_OK, SM_CXSMICON,
     SM_CYSMICON, SPI_GETWORKAREA, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW, WINDOW_STYLE, WM_APP,
@@ -35,6 +37,7 @@ const ID_BTN_TOGGLE_TOKEN: isize = 7003;
 const ID_EDIT_SPACE: isize = 7004;
 const ID_EDIT_HOTKEY: isize = 7005;
 const ID_RADIO_THEME_BASE: isize = 7010; // 7010..=7013
+const ID_CHK_AUTOSTART: isize = 7015;
 const ID_BTN_SAVE: isize = 7020;
 const ID_BTN_CANCEL: isize = 7021;
 
@@ -45,6 +48,7 @@ pub struct SettingsResult {
     pub space_uid: String,
     pub hotkey: String,
     pub theme: ThemeKind,
+    pub autostart: bool,
 }
 
 struct SettingsState {
@@ -58,6 +62,7 @@ struct SettingsState {
     edit_space: HWND,
     edit_hotkey: HWND,
     radios: [HWND; 4],
+    chk_autostart: HWND,
     token_visible: bool,
     original_theme: ThemeKind,
     selected_theme: ThemeKind,
@@ -131,7 +136,7 @@ pub fn open_settings_window(owner: HWND, cfg: &AppConfig) {
         let s = |v: i32| -> i32 { ((v as f32) * (dpi as f32 / 96.0)).round() as i32 };
 
         let win_w = s(420);
-        let win_h = s(392);
+        let win_h = s(428);
 
         // Center over owner window (clamped to screen work area)
         let mut or = RECT::default();
@@ -329,7 +334,30 @@ pub fn open_settings_window(owner: HWND, cfg: &AppConfig) {
 
         let cur_theme = cfg.theme_kind();
         SendMessageW(radios[cur_theme.index()], BM_SETCHECK, WPARAM(1), LPARAM(0));
-        cur_y += s(62);
+        cur_y += s(58);
+
+        // 5.5 Launch at Windows startup checkbox
+        let auto_lbl = make_wide("开机自动启动（登录 Windows 后静默驻留托盘）");
+        let chk_autostart = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            pcwstr(&auto_lbl),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            pad_x,
+            cur_y,
+            field_w,
+            s(24),
+            hwnd,
+            HMENU(ID_CHK_AUTOSTART as *mut _),
+            hinstance,
+            None,
+        )
+        .unwrap_or_default();
+        SendMessageW(chk_autostart, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        if is_autostart_enabled() {
+            SendMessageW(chk_autostart, BM_SETCHECK, WPARAM(1), LPARAM(0));
+        }
+        cur_y += s(36);
 
         // 6. Save / Cancel buttons
         let btn_w = s(106);
@@ -371,6 +399,7 @@ pub fn open_settings_window(owner: HWND, cfg: &AppConfig) {
             edit_space,
             edit_hotkey,
             radios,
+            chk_autostart,
             token_visible: false,
             original_theme: cur_theme,
             selected_theme: cur_theme,
@@ -463,6 +492,9 @@ unsafe extern "system" fn settings_wnd_proc(
                                 return;
                             }
 
+                            let autostart =
+                                SendMessageW(st.chk_autostart, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1;
+
                             PENDING_RESULT.with(|p| {
                                 *p.borrow_mut() = Some(SettingsResult {
                                     base_url,
@@ -470,6 +502,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                     space_uid,
                                     hotkey,
                                     theme: st.selected_theme,
+                                    autostart,
                                 });
                             });
                             st.saved = true;

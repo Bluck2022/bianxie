@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod autostart;
 mod clipboard;
 mod config;
 mod memos;
@@ -24,7 +25,10 @@ fn main() {
         handle
     };
 
-    let (cfg, cfg_path, needs_setup) = config::AppConfig::load_or_default();
+    let (mut cfg, cfg_path, needs_setup) = config::AppConfig::load_or_default();
+    if !needs_setup && std::env::args().any(|a| a == "--startup") {
+        cfg.start_minimized = true;
+    }
     if let Err(err) = ui::run(cfg, cfg_path, needs_setup) {
         ui::show_error_dialog(&err);
     }
