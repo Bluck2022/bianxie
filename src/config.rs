@@ -83,6 +83,8 @@ pub struct AppConfig {
     pub always_on_top: bool,
     #[serde(default = "default_true")]
     pub auto_hide_edge: bool,
+    #[serde(default)]
+    pub dock_edge: String,
     #[serde(default = "default_window_width")]
     pub window_width: f32,
     #[serde(default = "default_editor_height")]
@@ -127,6 +129,7 @@ impl Default for AppConfig {
             theme: default_theme(),
             always_on_top: true,
             auto_hide_edge: true,
+            dock_edge: String::new(),
             window_width: default_window_width(),
             editor_height: default_editor_height(),
             start_minimized: false,

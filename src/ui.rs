@@ -38,8 +38,8 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, RegisterHotKey, ReleaseCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
-    TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_RETURN,
+    GetFocus, GetKeyState, RegisterHotKey, ReleaseCapture, SetFocus, TrackMouseEvent,
+    UnregisterHotKey, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{
     DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, SetWindowSubclass,
@@ -49,22 +49,24 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, KillTimer, LoadCursorW, LoadImageW, MessageBoxW, MoveWindow, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
-    TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_WANTRETURN, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW,
-    IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SM_CXICON,
-    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_PAINT, WM_PASTE, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, LoadImageW, MessageBoxW,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
+    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, CS_DROPSHADOW,
+    CS_HREDRAW, CS_VREDRAW, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, HICON, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MINMAXINFO, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_PASTE, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 pub const WINDOW_CLASS_NAME: windows::core::PCWSTR = w!("BianxieMemosQuickNoteClass");
@@ -72,6 +74,8 @@ pub const WM_APP_SHOW: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_SEND: u32 = WM_APP + 3;
 const WM_APP_PASTE_IMG: u32 = WM_APP + 4;
+const WM_APP_ESC: u32 = WM_APP + 5;
+const WM_APP_EDIT_ACTIVE: u32 = WM_APP + 6;
 
 const HOTKEY_ID: i32 = 1001;
 const TRAY_ICON_ID: u32 = 2001;
@@ -130,11 +134,17 @@ struct AppState {
     confirm_delete_att: Option<(String, String)>,
     confirm_delete_memo: Option<String>,
 
+    // Edit mode for modifying published memos in place
+    editing_memo: Option<(String, String)>, // (memo_name, local_time_hhmm)
+    stashed_draft_text: String,
+    stashed_pending_images: Vec<PendingImage>,
+
     // Scroll & Hit-test
     scroll_y: f32,
     max_scroll_y: f32,
     timeline_viewport_rect: D2D_RECT_F,
     hits: Vec<HitRegion>,
+    dblclick_hits: Vec<(D2D_RECT_F, String)>,
     hover_point: Option<(f32, f32)>,
     tracking_mouse: bool,
     last_refresh: Instant,
@@ -149,8 +159,11 @@ struct AppState {
     unretracted_pos: (i32, i32),
     in_size_move: bool,
     settings_open: bool,
+    modal_dialog_open: bool,
     internal_resize: bool,
     mouse_outside_ticks: u32,
+    user_touched_edit: bool,
+    last_edit_activity: Instant,
 }
 
 impl AppState {
@@ -207,6 +220,10 @@ impl AppState {
             list_height_dip: self.list_height_dip,
             sending: self.sending,
             loading: self.loading,
+            editing_memo: self
+                .editing_memo
+                .as_ref()
+                .map(|(n, t)| (n.as_str(), t.as_str())),
             toast: self.toast.as_ref().map(|(s, e)| (s.as_str(), *e)),
             quick_tags: &self.config.quick_tags,
             pending_images: &self.pending_images,
@@ -333,10 +350,19 @@ impl AppState {
                 && self.dock_edge != DockEdge::None
                 && self.config.auto_hide_edge
             {
-                SetTimer(self.hwnd, TIMER_DOCK_CHECK, 250, None);
+                SetTimer(self.hwnd, TIMER_DOCK_CHECK, 180, None);
             } else {
                 let _ = KillTimer(self.hwnd, TIMER_DOCK_CHECK);
             }
+        }
+    }
+
+    fn set_dock_edge_and_persist(&mut self, edge: DockEdge) {
+        self.dock_edge = edge;
+        let new_str = edge.as_str();
+        if self.config.dock_edge != new_str {
+            self.config.dock_edge = new_str.to_string();
+            let _ = self.config.save(&self.config_path);
         }
     }
 
@@ -350,7 +376,7 @@ impl AppState {
             let w = wr.right - wr.left;
             let h = wr.bottom - wr.top;
             let wa = self.current_monitor_work_area();
-            let snap_margin = ((22.0 * self.dpi as f32) / 96.0).round() as i32;
+            let snap_margin = ((44.0 * self.dpi as f32) / 96.0).round() as i32;
 
             let prev_edge = self.dock_edge;
             let (new_edge, nx, ny) = if wr.left <= wa.left + snap_margin {
@@ -363,7 +389,7 @@ impl AppState {
                 (DockEdge::None, wr.left, wr.top)
             };
 
-            self.dock_edge = new_edge;
+            self.set_dock_edge_and_persist(new_edge);
             self.mouse_outside_ticks = 0;
 
             if new_edge != DockEdge::None && (nx != wr.left || ny != wr.top) {
@@ -385,7 +411,7 @@ impl AppState {
                     DockEdge::Top => "顶部",
                     DockEdge::None => "",
                 };
-                self.show_toast(format!("已靠{}吸附（无输入时移开自动收起）", side), false);
+                self.show_toast(format!("已靠{}吸附（离开区域或未点输入框自动收起）", side), false);
             }
         }
     }
@@ -398,9 +424,8 @@ impl AppState {
         let (w, h) = self.desired_window_px();
         let nx = wa.right - w;
         let ny = wa.top + ((wa.bottom - wa.top) - h) / 3;
-        self.dock_edge = DockEdge::Right;
         self.config.auto_hide_edge = true;
-        let _ = self.config.save(&self.config_path);
+        self.set_dock_edge_and_persist(DockEdge::Right);
         unsafe {
             let z = if self.config.always_on_top {
                 HWND_TOPMOST
@@ -412,13 +437,22 @@ impl AppState {
             self.internal_resize = false;
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
-            let _ = SetFocus(self.edit_hwnd);
         }
         self.visible = true;
+        self.user_touched_edit = false;
         self.mouse_outside_ticks = 0;
         self.reposition_edit();
         self.update_dock_timer();
-        self.show_toast("已靠右边缘吸附（无输入时移开自动收起）", false);
+        self.show_toast("已靠右吸附（未点输入框或离开窗口自动收起）", false);
+    }
+
+    fn undock_from_edge(&mut self) {
+        if self.dock_retracted {
+            self.unretract_from_edge(true);
+        }
+        self.set_dock_edge_and_persist(DockEdge::None);
+        self.update_dock_timer();
+        self.show_toast("已取消靠边吸附（自由悬浮模式）", false);
     }
 
     fn retract_to_edge(&mut self) {
@@ -475,6 +509,10 @@ impl AppState {
         }
         self.dock_retracted = false;
         self.mouse_outside_ticks = 0;
+        self.user_touched_edit = activate_focus;
+        if activate_focus {
+            self.last_edit_activity = Instant::now();
+        }
 
         let wa = self.current_monitor_work_area();
         let (w, h) = self.desired_window_px();
@@ -519,38 +557,58 @@ impl AppState {
             || !self.config.auto_hide_edge
             || self.in_size_move
             || self.settings_open
+            || self.modal_dialog_open
             || self.sending
         {
             self.mouse_outside_ticks = 0;
             return;
         }
 
-        // Core rule: if user has typed text or pasted images, NEVER auto-retract!
-        if self.has_unsaved_input() {
-            self.mouse_outside_ticks = 0;
-            return;
-        }
-
         unsafe {
+            // 1. Check whether mouse cursor is inside the window region
             let mut pt = POINT::default();
             let mut wr = RECT::default();
-            if GetCursorPos(&mut pt).is_ok() && GetWindowRect(self.hwnd, &mut wr).is_ok() {
-                let margin = 8;
-                let inside = pt.x >= wr.left - margin
+            let cursor_inside = if GetCursorPos(&mut pt).is_ok() && GetWindowRect(self.hwnd, &mut wr).is_ok() {
+                let margin = 4;
+                pt.x >= wr.left - margin
                     && pt.x <= wr.right + margin
                     && pt.y >= wr.top - margin
-                    && pt.y <= wr.bottom + margin;
-                if inside {
+                    && pt.y <= wr.bottom + margin
+            } else {
+                false
+            };
+
+            if cursor_inside {
+                self.mouse_outside_ticks = 0;
+                return;
+            }
+
+            // 2. Cursor is OUTSIDE the window!
+            // Stay open ONLY if the user actively focused the input box AND is typing in it
+            // (window is still foreground AND focus is in edit_hwnd AND touched/typed recently).
+            let is_foreground = GetForegroundWindow() == self.hwnd;
+            let focus_in_edit = is_foreground && GetFocus() == self.edit_hwnd;
+
+            if focus_in_edit && self.user_touched_edit {
+                // If user has typed/clicked inside the input box within the last 3s, keep open;
+                // or if editing a memo / has unsaved input while actively focused in edit box.
+                if self.last_edit_activity.elapsed().as_secs() < 3
+                    || self.editing_memo.is_some()
+                    || self.has_unsaved_input()
+                {
                     self.mouse_outside_ticks = 0;
                     return;
                 }
             }
-        }
 
-        self.mouse_outside_ticks += 1;
-        if self.mouse_outside_ticks >= 3 {
-            self.mouse_outside_ticks = 0;
-            self.retract_to_edge();
+            // Otherwise: mouse left window AND user is NOT actively editing in the input box
+            // (e.g., clicked another app, or hovered the edge strip without clicking input box) -> retract!
+            self.mouse_outside_ticks += 1;
+            let threshold = if !is_foreground { 1 } else { 2 };
+            if self.mouse_outside_ticks >= threshold {
+                self.mouse_outside_ticks = 0;
+                self.retract_to_edge();
+            }
         }
     }
 
@@ -710,12 +768,83 @@ impl AppState {
         }
     }
 
+    fn start_editing_memo(&mut self, memo_name: &str) {
+        let Some(memo) = self.memos.iter().find(|m| m.name == memo_name).cloned() else {
+            return;
+        };
+        if self.editing_memo.is_none() {
+            self.stashed_draft_text = self.get_edit_text();
+            self.stashed_pending_images = std::mem::take(&mut self.pending_images);
+        } else {
+            self.pending_images.clear();
+        }
+
+        self.editing_memo = Some((memo.name.clone(), memo.local_time_hhmm.clone()));
+        self.set_edit_text(&memo.content);
+        self.user_touched_edit = true;
+        self.last_edit_activity = Instant::now();
+        self.sync_window_size_and_edit();
+        self.show_toast(
+            format!("正在编辑 {} 的记录（Ctrl+Enter 保存 / Esc 取消）", memo.local_time_hhmm),
+            false,
+        );
+        unsafe {
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(self.edit_hwnd);
+            let len = GetWindowTextLengthW(self.edit_hwnd) as usize;
+            SendMessageW(self.edit_hwnd, EM_SETSEL, WPARAM(len), LPARAM(len as isize));
+        }
+    }
+
+    fn cancel_editing_memo(&mut self) {
+        if self.editing_memo.is_none() {
+            return;
+        }
+        self.editing_memo = None;
+        let restored = std::mem::take(&mut self.stashed_draft_text);
+        self.pending_images = std::mem::take(&mut self.stashed_pending_images);
+        self.set_edit_text(&restored);
+        self.sync_window_size_and_edit();
+        self.show_toast("已取消编辑", false);
+        unsafe {
+            let _ = SetFocus(self.edit_hwnd);
+        }
+    }
+
     fn handle_send_memo(&mut self) {
         if self.sending {
             return;
         }
         let text = self.get_edit_text();
         let trimmed = text.trim().to_string();
+
+        if let Some((memo_name, _)) = self.editing_memo.clone() {
+            let existing_attachments = self
+                .memos
+                .iter()
+                .find(|m| m.name == memo_name)
+                .map(|m| m.attachments.clone())
+                .unwrap_or_default();
+            if trimmed.is_empty() && existing_attachments.is_empty() && self.pending_images.is_empty() {
+                self.show_toast("内容不能为空", true);
+                return;
+            }
+            let new_images: Vec<(String, String, Vec<u8>)> = self
+                .pending_images
+                .iter()
+                .map(|p| (p.filename.clone(), p.mime_type.clone(), p.upload_bytes.clone()))
+                .collect();
+            self.sending = true;
+            self.invalidate();
+            let _ = self.worker.tx.send(WorkerCommand::UpdateMemo {
+                memo_name,
+                content: trimmed,
+                existing_attachments,
+                new_images,
+            });
+            return;
+        }
+
         if trimmed.is_empty() && self.pending_images.is_empty() {
             self.show_toast("请先输入文字或粘贴一张图片", true);
             return;
@@ -794,6 +923,13 @@ impl AppState {
                 self.sync_edit_style();
                 self.show_toast(format!("已切换主题：{}", next.display_name()), false);
             }
+            HitAction::ToggleDock => {
+                if self.dock_edge != DockEdge::None {
+                    self.undock_from_edge();
+                } else {
+                    self.dock_to_right_now();
+                }
+            }
             HitAction::TogglePin => {
                 self.config.always_on_top = !self.config.always_on_top;
                 let _ = self.config.save(&self.config_path);
@@ -821,7 +957,9 @@ impl AppState {
                 self.hide_window();
             }
             HitAction::PickImage => {
+                self.modal_dialog_open = true;
                 let paths = pick_image_files(self.hwnd);
+                self.modal_dialog_open = false;
                 if !paths.is_empty() {
                     self.add_image_files(&paths);
                 }
@@ -834,6 +972,9 @@ impl AppState {
             }
             HitAction::SendMemo => {
                 self.handle_send_memo();
+            }
+            HitAction::CancelEdit => {
+                self.cancel_editing_memo();
             }
             HitAction::RemovePendingImage(id) => {
                 self.pending_images.retain(|p| p.id != id);
@@ -864,6 +1005,9 @@ impl AppState {
                     self.expanded_memos.insert(memo_name);
                 }
                 self.invalidate();
+            }
+            HitAction::EditMemo(memo_name) => {
+                self.start_editing_memo(&memo_name);
             }
             HitAction::CopyMemo(memo_name) => {
                 if let Some(m) = self.memos.iter().find(|x| x.name == memo_name) {
@@ -973,6 +1117,40 @@ impl AppState {
                         let _ = SetFocus(self.edit_hwnd);
                     }
                 }
+                WorkerEvent::MemoUpdated(updated) => {
+                    self.sending = false;
+                    // Cache any newly appended images' thumbnails
+                    let new_count = self.pending_images.len();
+                    if new_count > 0 && updated.attachments.len() >= new_count {
+                        let start = updated.attachments.len() - new_count;
+                        for (att, pending) in updated.attachments[start..]
+                            .iter()
+                            .zip(self.pending_images.iter())
+                        {
+                            self.thumbs.insert(
+                                att.name.clone(),
+                                CachedThumb {
+                                    width: pending.thumb_w,
+                                    height: pending.thumb_h,
+                                    bgra: pending.thumb_bgra.clone(),
+                                },
+                            );
+                        }
+                    }
+
+                    if let Some(slot) = self.memos.iter_mut().find(|m| m.name == updated.name) {
+                        *slot = updated;
+                    }
+                    self.editing_memo = None;
+                    let restored = std::mem::take(&mut self.stashed_draft_text);
+                    self.pending_images = std::mem::take(&mut self.stashed_pending_images);
+                    self.set_edit_text(&restored);
+                    self.sync_window_size_and_edit();
+                    self.show_toast("修改已同步保存到 Memos", false);
+                    unsafe {
+                        let _ = SetFocus(self.edit_hwnd);
+                    }
+                }
                 WorkerEvent::AttachmentDeleted {
                     memo_name,
                     deleted_attachment_name,
@@ -1022,7 +1200,7 @@ pub fn run(config: AppConfig, config_path: PathBuf, needs_setup: bool) -> Result
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW | CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance,
             hIcon: app_icon_big,
@@ -1112,6 +1290,11 @@ pub fn run(config: AppConfig, config_path: PathBuf, needs_setup: bool) -> Result
         let init_editor_h = config
             .editor_height
             .clamp(MIN_EDITOR_HEIGHT_DIP, MAX_EDITOR_HEIGHT_DIP);
+        let init_dock_edge = if config.auto_hide_edge {
+            DockEdge::from_str(&config.dock_edge)
+        } else {
+            DockEdge::None
+        };
 
         let mut app = AppState {
             config,
@@ -1140,10 +1323,14 @@ pub fn run(config: AppConfig, config_path: PathBuf, needs_setup: bool) -> Result
             requested_thumbs: HashSet::new(),
             confirm_delete_att: None,
             confirm_delete_memo: None,
+            editing_memo: None,
+            stashed_draft_text: String::new(),
+            stashed_pending_images: Vec::new(),
             scroll_y: 0.0,
             max_scroll_y: 0.0,
             timeline_viewport_rect: D2D_RECT_F::default(),
             hits: Vec::new(),
+            dblclick_hits: Vec::new(),
             hover_point: None,
             tracking_mouse: false,
             last_refresh: Instant::now(),
@@ -1151,18 +1338,21 @@ pub fn run(config: AppConfig, config_path: PathBuf, needs_setup: bool) -> Result
             window_width_dip: init_width,
             editor_height_dip: init_editor_h,
             list_height_dip: DEFAULT_LIST_HEIGHT_DIP,
-            dock_edge: DockEdge::None,
+            dock_edge: init_dock_edge,
             dock_retracted: false,
             unretracted_pos: (0, 0),
             in_size_move: false,
             settings_open: needs_setup,
+            modal_dialog_open: false,
             internal_resize: false,
             mouse_outside_ticks: 0,
+            user_touched_edit: false,
+            last_edit_activity: Instant::now(),
         };
 
         app.sync_edit_style();
 
-        // Center initial window cleanly in work area
+        // Position initial window (flush to saved dock edge if docked, otherwise centered)
         let (w_px, h_px) = app.desired_window_px();
         let mut wa = RECT::default();
         let _ = SystemParametersInfoW(
@@ -1171,8 +1361,15 @@ pub fn run(config: AppConfig, config_path: PathBuf, needs_setup: bool) -> Result
             Some(&mut wa as *mut RECT as *mut _),
             Default::default(),
         );
-        let init_x = wa.left + ((wa.right - wa.left) - w_px) / 2;
-        let init_y = wa.top + ((wa.bottom - wa.top) - h_px) / 3;
+        let (init_x, init_y) = match app.dock_edge {
+            DockEdge::Left => (wa.left, wa.top + ((wa.bottom - wa.top) - h_px) / 3),
+            DockEdge::Right => (wa.right - w_px, wa.top + ((wa.bottom - wa.top) - h_px) / 3),
+            DockEdge::Top => (wa.left + ((wa.right - wa.left) - w_px) / 2, wa.top),
+            DockEdge::None => (
+                wa.left + ((wa.right - wa.left) - w_px) / 2,
+                wa.top + ((wa.bottom - wa.top) - h_px) / 3,
+            ),
+        };
         let z = if app.config.always_on_top {
             HWND_TOPMOST
         } else {
@@ -1252,11 +1449,15 @@ unsafe extern "system" fn edit_subclass_proc(
 ) -> LRESULT {
     let parent = HWND(ref_data as *mut _);
     match msg {
+        WM_LBUTTONDOWN => {
+            let _ = PostMessageW(parent, WM_APP_EDIT_ACTIVE, WPARAM(0), LPARAM(0));
+        }
         WM_KEYDOWN => {
+            let _ = PostMessageW(parent, WM_APP_EDIT_ACTIVE, WPARAM(0), LPARAM(0));
             let vk = wparam.0 as u16;
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             if vk == VK_ESCAPE.0 {
-                let _ = PostMessageW(parent, WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(parent, WM_APP_ESC, WPARAM(0), LPARAM(0));
                 return LRESULT(0);
             }
             if ctrl && vk == VK_RETURN.0 {
@@ -1313,6 +1514,45 @@ unsafe extern "system" fn wnd_proc(
                 handled = app.handle_paste_clipboard_images();
             });
             LRESULT(if handled { 1 } else { 0 })
+        }
+        WM_APP_ESC => {
+            with_app(|app| {
+                if app.editing_memo.is_some() {
+                    app.cancel_editing_memo();
+                } else {
+                    app.hide_window();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_EDIT_ACTIVE => {
+            with_app(|app| {
+                app.user_touched_edit = true;
+                app.last_edit_activity = Instant::now();
+                app.mouse_outside_ticks = 0;
+            });
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            let state = (wparam.0 & 0xFFFF) as u32;
+            if state == WA_INACTIVE {
+                with_app(|app| {
+                    app.user_touched_edit = false;
+                    if app.visible
+                        && !app.dock_retracted
+                        && app.dock_edge != DockEdge::None
+                        && app.config.auto_hide_edge
+                        && !app.in_size_move
+                        && !app.settings_open
+                        && !app.modal_dialog_open
+                        && !app.sending
+                    {
+                        app.mouse_outside_ticks = 1;
+                        app.update_dock_timer();
+                    }
+                });
+            }
+            LRESULT(0)
         }
         WM_APP_SETTINGS_PREVIEW_THEME => {
             let idx = wparam.0;
@@ -1413,7 +1653,13 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
-                with_app(|app| app.hide_window());
+                with_app(|app| {
+                    if app.editing_memo.is_some() {
+                        app.cancel_editing_memo();
+                    } else {
+                        app.hide_window();
+                    }
+                });
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1561,6 +1807,7 @@ unsafe extern "system" fn wnd_proc(
                 app.max_scroll_y = layout.max_scroll_y;
                 app.scroll_y = app.scroll_y.clamp(0.0, app.max_scroll_y);
                 app.hits = layout.hits;
+                app.dblclick_hits = layout.dblclick_hits;
             });
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
@@ -1624,6 +1871,35 @@ unsafe extern "system" fn wnd_proc(
             } else {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+        }
+        WM_LBUTTONDBLCLK => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            with_app(|app| {
+                if app.dock_retracted {
+                    app.unretract_from_edge(true);
+                    return;
+                }
+                let scale = app.dpi as f32 / 96.0;
+                let x = x_px / scale;
+                let y = y_px / scale;
+                // Ignore double-clicks on specific action buttons (e.g. delete/copy/expand)
+                let on_button = app
+                    .hits
+                    .iter()
+                    .any(|h| rect_contains(&h.rect, x, y) && !matches!(h.action, HitAction::EditMemo(_)));
+                if !on_button {
+                    let target = app
+                        .dblclick_hits
+                        .iter()
+                        .find(|(r, _)| rect_contains(r, x, y))
+                        .map(|(_, name)| name.clone());
+                    if let Some(memo_name) = target {
+                        app.start_editing_memo(&memo_name);
+                    }
+                }
+            });
+            LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
@@ -1824,6 +2100,10 @@ fn paint_app_state(
         list_height_dip: app.list_height_dip,
         sending: app.sending,
         loading: app.loading,
+        editing_memo: app
+            .editing_memo
+            .as_ref()
+            .map(|(n, t)| (n.as_str(), t.as_str())),
         toast: app.toast.as_ref().map(|(s, e)| (s.as_str(), *e)),
         quick_tags: &app.config.quick_tags,
         pending_images: &app.pending_images,

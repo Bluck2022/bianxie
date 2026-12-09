@@ -49,6 +49,26 @@ pub enum DockEdge {
     Top,
 }
 
+impl DockEdge {
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "left" => Self::Left,
+            "right" => Self::Right,
+            "top" => Self::Top,
+            _ => Self::None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Top => "top",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DayFilter {
     Today,
@@ -60,16 +80,19 @@ pub enum HitAction {
     TitleBarDrag,
     OpenSettings,
     CycleTheme,
+    ToggleDock,
     TogglePin,
     Refresh,
     HideToTray,
     PickImage,
     InsertTag(String),
     SendMemo,
+    CancelEdit,
     RemovePendingImage(u64),
     ToggleDrawer,
     SelectDay(DayFilter),
     ToggleExpandMemo(String),
+    EditMemo(String),
     CopyMemo(String),
     DeleteMemo(String),
     OpenAttachment {
@@ -107,6 +130,7 @@ pub struct RenderState<'a> {
     pub list_height_dip: f32,
     pub sending: bool,
     pub loading: bool,
+    pub editing_memo: Option<(&'a str, &'a str)>,
     pub toast: Option<(&'a str, bool)>, // (message, is_error)
     pub quick_tags: &'a [String],
     pub pending_images: &'a [PendingImage],
@@ -125,6 +149,7 @@ pub struct LayoutMetrics {
     pub timeline_viewport_rect: D2D_RECT_F,
     pub max_scroll_y: f32,
     pub hits: Vec<HitRegion>,
+    pub dblclick_hits: Vec<(D2D_RECT_F, String)>,
 }
 
 #[derive(Clone, Copy)]
@@ -430,6 +455,7 @@ impl Renderer {
         let palette = ThemePalette::get(state.theme);
 
         let mut hits: Vec<HitRegion> = Vec::with_capacity(48);
+        let mut dblclick_hits: Vec<(D2D_RECT_F, String)> = Vec::with_capacity(16);
 
         self.ensure_backbuffer(hdc, px_w, px_h);
         if self.mem_dc.is_invalid() {
@@ -437,6 +463,7 @@ impl Renderer {
                 timeline_viewport_rect: D2D_RECT_F::default(),
                 max_scroll_y: 0.0,
                 hits,
+                dblclick_hits,
             };
         }
 
@@ -456,6 +483,7 @@ impl Renderer {
                     timeline_viewport_rect,
                     max_scroll_y,
                     hits,
+                    dblclick_hits,
                 };
             }
 
@@ -519,6 +547,7 @@ impl Renderer {
                     timeline_viewport_rect,
                     max_scroll_y,
                     hits,
+                    dblclick_hits,
                 };
             }
 
@@ -624,8 +653,8 @@ impl Renderer {
                 );
             }
 
-            // Right header buttons: [Settings] [Theme] [Pin] [Refresh] [Hide]
-            let btn_size = 25.0;
+            // Right header buttons: [Settings] [Theme] [Dock] [Pin] [Refresh] [Hide]
+            let btn_size = 24.0;
             let btn_y = (HEADER_HEIGHT_DIP - btn_size) / 2.0;
             let mut rx = width_dip - 10.0;
 
@@ -634,6 +663,8 @@ impl Renderer {
             let refresh_rect = D2D_RECT_F { left: rx - btn_size, top: btn_y, right: rx, bottom: btn_y + btn_size };
             rx -= btn_size + 3.0;
             let pin_rect = D2D_RECT_F { left: rx - btn_size, top: btn_y, right: rx, bottom: btn_y + btn_size };
+            rx -= btn_size + 3.0;
+            let dock_rect = D2D_RECT_F { left: rx - btn_size, top: btn_y, right: rx, bottom: btn_y + btn_size };
             rx -= btn_size + 3.0;
             let theme_rect = D2D_RECT_F { left: rx - btn_size, top: btn_y, right: rx, bottom: btn_y + btn_size };
             rx -= btn_size + 3.0;
@@ -688,6 +719,20 @@ impl Renderer {
                 &b_pin_fg,
             );
             hits.push(HitRegion { rect: theme_rect, action: HitAction::CycleTheme, pointer_cursor: true });
+
+            draw_icon_button(
+                &self.target,
+                &self.fmt_center_small,
+                dock_rect,
+                "靠",
+                is_hovered(&dock_rect),
+                state.dock_edge != DockEdge::None,
+                &b_chip_hover,
+                &b_pin_bg,
+                &b_text_sec,
+                &b_pin_fg,
+            );
+            hits.push(HitRegion { rect: dock_rect, action: HitAction::ToggleDock, pointer_cursor: true });
 
             draw_icon_button(
                 &self.target,
@@ -779,13 +824,59 @@ impl Renderer {
             if let Some(ref b) = b_card {
                 self.target.FillRoundedRectangle(&composer_rr, b);
             }
-            if let Some(ref b) = b_border {
-                self.target.DrawRoundedRectangle(&composer_rr, b, 1.0, None);
+            let composer_border_brush = if state.editing_memo.is_some() {
+                &b_accent
+            } else {
+                &b_border
+            };
+            if let Some(ref b) = composer_border_brush {
+                self.target.DrawRoundedRectangle(
+                    &composer_rr,
+                    b,
+                    if state.editing_memo.is_some() { 1.5 } else { 1.0 },
+                    None,
+                );
             }
-            if let Some(ref b) = b_muted {
+            if let Some((_, time_hhmm)) = state.editing_memo {
+                let edit_banner = format!("✎ 正在编辑 {} 的记录（Ctrl+Enter 保存 / Esc 取消）", time_hhmm);
+                let cancel_rect = D2D_RECT_F {
+                    left: composer_rect.right - 56.0,
+                    top: composer_rect.top + 3.0,
+                    right: composer_rect.right - 8.0,
+                    bottom: composer_rect.top + 21.0,
+                };
+                if let Some(ref b) = b_accent {
+                    draw_text(
+                        &self.target,
+                        &edit_banner,
+                        &self.fmt_tiny,
+                        D2D_RECT_F {
+                            left: composer_rect.left + 10.0,
+                            top: composer_rect.top + 3.0,
+                            right: cancel_rect.left - 4.0,
+                            bottom: composer_rect.top + 21.0,
+                        },
+                        b,
+                    );
+                }
+                draw_text_action(
+                    &self.target,
+                    &self.fmt_center_tiny,
+                    cancel_rect,
+                    "取消编辑",
+                    is_hovered(&cancel_rect),
+                    &b_danger_soft,
+                    &b_danger,
+                );
+                hits.push(HitRegion {
+                    rect: cancel_rect,
+                    action: HitAction::CancelEdit,
+                    pointer_cursor: true,
+                });
+            } else if let Some(ref b) = b_muted {
                 draw_text(
                     &self.target,
-                    "粘贴 AI 对话或截图 (Ctrl+V) · 边缘可拉宽拉长 · 靠边自动收起",
+                    "粘贴文字或截图 (Ctrl+V) · 双击下方记录可编辑 · 边缘可拉宽拉长",
                     &self.fmt_tiny,
                     D2D_RECT_F {
                         left: composer_rect.left + 10.0,
@@ -883,8 +974,9 @@ impl Renderer {
                 lx += tw + 6.0;
             }
 
-            // Primary Send button
-            let send_w = 88.0;
+            // Primary Send / Save Edit button
+            let is_editing = state.editing_memo.is_some();
+            let send_w = if is_editing { 96.0 } else { 88.0 };
             let send_rect = D2D_RECT_F {
                 left: composer_rect.right - 10.0 - send_w,
                 top: tb_top,
@@ -903,13 +995,14 @@ impl Renderer {
                 );
             }
             if let Some(ref b) = b_white {
-                draw_text(
-                    &self.target,
-                    if state.sending { "发送中…" } else { "发送 ↵" },
-                    &self.fmt_center_small,
-                    send_rect,
-                    b,
-                );
+                let btn_lbl = if state.sending {
+                    if is_editing { "保存中…" } else { "发送中…" }
+                } else if is_editing {
+                    "保存修改 ↵"
+                } else {
+                    "发送 ↵"
+                };
+                draw_text(&self.target, btn_lbl, &self.fmt_center_small, send_rect, b);
             }
             if !state.sending {
                 hits.push(HitRegion { rect: send_rect, action: HitAction::SendMemo, pointer_cursor: true });
@@ -1166,13 +1259,26 @@ impl Renderer {
                                 }
                             }
 
-                            // Card box
+                            // Card box (highlight border if currently being edited!)
+                            let is_card_editing = state
+                                .editing_memo
+                                .map(|(n, _)| n == memo.name.as_str())
+                                .unwrap_or(false);
                             let card_rr = D2D1_ROUNDED_RECT { rect: card_rect, radiusX: 9.0, radiusY: 9.0 };
                             if let Some(ref b) = b_card {
                                 self.target.FillRoundedRectangle(&card_rr, b);
                             }
-                            if let Some(ref b) = b_border {
-                                self.target.DrawRoundedRectangle(&card_rr, b, 1.0, None);
+                            let cborder = if is_card_editing { &b_accent } else { &b_border };
+                            if let Some(ref b) = cborder {
+                                self.target.DrawRoundedRectangle(
+                                    &card_rr,
+                                    b,
+                                    if is_card_editing { 1.5 } else { 1.0 },
+                                    None,
+                                );
+                            }
+                            if let Some(clipped) = clip_rect(card_rect, viewport) {
+                                dblclick_hits.push((clipped, memo.name.clone()));
                             }
 
                             // Memo body text
@@ -1307,6 +1413,25 @@ impl Renderer {
                                 fx += 52.0;
                             }
 
+                            let edit_btn_rect = D2D_RECT_F { left: fx, top: ft_top, right: fx + 34.0, bottom: ft_bot };
+                            draw_text_action(
+                                &self.target,
+                                &self.fmt_center_tiny,
+                                edit_btn_rect,
+                                "编辑",
+                                is_hovered(&edit_btn_rect) || is_card_editing,
+                                &b_accent_soft,
+                                &b_accent,
+                            );
+                            if let Some(clipped) = clip_rect(edit_btn_rect, viewport) {
+                                hits.push(HitRegion {
+                                    rect: clipped,
+                                    action: HitAction::EditMemo(memo.name.clone()),
+                                    pointer_cursor: true,
+                                });
+                            }
+                            fx += 38.0;
+
                             let copy_rect = D2D_RECT_F { left: fx, top: ft_top, right: fx + 34.0, bottom: ft_bot };
                             draw_text_action(
                                 &self.target,
@@ -1405,6 +1530,7 @@ impl Renderer {
             timeline_viewport_rect,
             max_scroll_y,
             hits,
+            dblclick_hits,
         }
     }
 }

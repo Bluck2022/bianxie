@@ -268,6 +268,25 @@ impl MemosClient {
         }
     }
 
+    pub fn update_memo(
+        &self,
+        memo_name: &str,
+        content: &str,
+        all_attachments: Option<&[AttachmentDto]>,
+    ) -> Result<MemoItem, String> {
+        let url = format!("{}/api/{}?updateMask=content", self.base_url, memo_name);
+        let payload = serde_json::json!({
+            "name": memo_name,
+            "content": content,
+        });
+        let mut updated: MemoDto = self.request_json("PATCH", &url, Some(&payload))?;
+        if let Some(atts) = all_attachments {
+            self.set_memo_attachments(memo_name, atts)?;
+            updated.attachments = atts.to_vec();
+        }
+        Ok(MemoItem::from_dto(updated))
+    }
+
     pub fn fetch_attachment_bytes(
         &self,
         att: &AttachmentDto,
@@ -539,6 +558,12 @@ mod tests {
             .list_recent_space_memos()
             .expect("list_recent_space_memos");
         assert!(listed.iter().any(|m| m.name == memo.name));
+
+        // 4.5 Update memo content and verify sync
+        let updated = client
+            .update_memo(&memo.name, "[bianxie E2E 联调测试 - 已编辑修改]", None)
+            .expect("update_memo");
+        assert_eq!(updated.content, "[bianxie E2E 联调测试 - 已编辑修改]");
 
         // 5. Delete attachment from memo (unbind + delete)
         client

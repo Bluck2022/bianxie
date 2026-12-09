@@ -28,6 +28,12 @@ pub enum WorkerCommand {
     DeleteMemo {
         memo_name: String,
     },
+    UpdateMemo {
+        memo_name: String,
+        content: String,
+        existing_attachments: Vec<AttachmentDto>,
+        new_images: Vec<(String, String, Vec<u8>)>,
+    },
     LoadThumbnail {
         att: AttachmentDto,
     },
@@ -42,6 +48,7 @@ pub enum WorkerEvent {
     },
     MemosLoaded(Vec<MemoItem>),
     MemoSent(MemoItem),
+    MemoUpdated(MemoItem),
     AttachmentDeleted {
         memo_name: String,
         deleted_attachment_name: String,
@@ -164,6 +171,42 @@ pub fn spawn_worker(mut client: MemosClient, hwnd: HWND) -> WorkerHandle {
                     Ok(()) => notify(WorkerEvent::MemoDeleted { memo_name }),
                     Err(e) => notify(WorkerEvent::Error(format!("删除记录失败: {}", e))),
                 },
+                WorkerCommand::UpdateMemo {
+                    memo_name,
+                    content,
+                    mut existing_attachments,
+                    new_images,
+                } => {
+                    let has_new = !new_images.is_empty();
+                    let mut upload_err = None;
+                    for (filename, mime, bytes) in new_images {
+                        match client.upload_attachment(&filename, &mime, &bytes) {
+                            Ok(att) => existing_attachments.push(att),
+                            Err(e) => {
+                                upload_err = Some(format!("上传图片失败 ({}): {}", filename, e));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = upload_err {
+                        notify(WorkerEvent::Error(err));
+                        continue;
+                    }
+                    let atts_opt = if has_new {
+                        Some(existing_attachments.as_slice())
+                    } else {
+                        None
+                    };
+                    match client.update_memo(&memo_name, &content, atts_opt) {
+                        Ok(mut updated) => {
+                            if !has_new && updated.attachments.is_empty() && !existing_attachments.is_empty() {
+                                updated.attachments = existing_attachments;
+                            }
+                            notify(WorkerEvent::MemoUpdated(updated));
+                        }
+                        Err(e) => notify(WorkerEvent::Error(format!("保存修改失败: {}", e))),
+                    }
+                }
                 WorkerCommand::LoadThumbnail { att } => {
                     if let Ok(bytes) = client.fetch_attachment_bytes(&att, true) {
                         if let Some((w, h, bgra)) = decode_to_thumbnail_bgra(&bytes, 168, 112) {
